@@ -17,14 +17,13 @@ Results are cached two ways, and the distinction matters:
 Only the second lets a parser fix be replayed offline (--reparse). The first
 alone does not: it already contains whatever the old parser produced.
 
-Interrupted runs resume cleanly from either. A species costs one request for
-the list of its records and one per record, because only the single-record
-endpoint returns the status history. A cold run over all ~5,200 species is
-about 17,800 requests and 25,000 records. That is more than Researcher access
-allows (5,000 requests a day, 10,000 records in 30 days); it needs Project
-access, where it takes about 2.5 hours at 120 requests a minute. When a limit
-is reached the run stops with the API's message, and the next run resumes from
-the cache. With a warm cache only the new binomials are fetched.
+Interrupted runs resume cleanly from either. A species costs one request, which
+returns its records in full. A cold run over all ~5,200 species is about 5,300
+requests and 12,500 records. That is more than Researcher access allows (5,000
+requests a day, 10,000 records in 30 days); it needs Project access, where it
+takes about 45 minutes at 120 requests a minute. When a limit is reached the
+run stops with the API's message, and the next run resumes from the cache. With
+a warm cache only the new binomials are fetched.
 
 Re-applies the 2025 Addenda overlay (addenda_overlay.apply_synonyms) after
 rebuilding the map — without it a scrape silently reverts the addenda's
@@ -101,10 +100,10 @@ def fetch_records(client: ecof_api.Client, **query) -> list[dict]:
 
     genus + species returns what the catalog's own species search shows for that
     name: the records described under it and the records it is the current name
-    of. family + species returns the family's records with that epithet.
+    of. family + species returns the family's records with that epithet. q with
+    phrase=True returns the records whose text has those words together.
     """
-    return [{k: record[k] for k in RECORD_FIELDS}
-            for record in (client.species_record(r["id"]) for r in client.species(**query))]
+    return [{k: record[k] for k in RECORD_FIELDS} for record in client.species(**query)]
 
 
 # ── Parse ─────────────────────────────────────────────────────────────────────

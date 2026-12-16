@@ -1,6 +1,6 @@
 """
 Tests of the catalog access through the ECoF Data API (ecof_api.py and the
-scripts built on it). They make real requests, about 70 per run, so they need a
+scripts built on it). They make real requests, about 15 per run, so they need a
 key and are skipped without one:
 
     ECOF_API_KEY=ecof_... uv run --with requests python -m unittest test_ecof_api -v
@@ -40,6 +40,7 @@ class TestRefusals(unittest.TestCase):
         with self.assertRaises(ecof_api.ApiError) as cm:
             client.species(genus="Salmo", species="trutta")
         self.assertIn("HTTP 401", str(cm.exception))
+        self.assertIn("Unknown API key", str(cm.exception))
         self.assertIn(f"Get a key at {ecof_api.API_URL}/", str(cm.exception))
 
 
@@ -88,21 +89,35 @@ class TestCatalogAccess(unittest.TestCase):
     def test_chain_name_verdicts(self):
         # Ictalurus melas, refused on the Ameiurus nebulosus page, is the
         # catalog's Ameiurus melas, described as Silurus melas: the name query
-        # finds nothing and the family query finds the entry. Antennarius
+        # finds nothing and the phrase search finds the entry. Antennarius
         # striatus is valid elsewhere, but the 6th and 7th edition lists used it
         # for what is now A. scaber.
         valid = {"Ameiurus melas", "Ameiurus nebulosus", "Antennarius scaber"}
         page = esch.fetch_records(self.client, genus="Ictalurus", species="melas")
         self.assertEqual(verify_chain_names.own_entries(page, "Ictalurus melas"), [])
-        family = esch.fetch_records(self.client, family="Ictaluridae", species="melas")
+        found = esch.fetch_records(self.client, q="Ictalurus melas", phrase="true")
         r = verify_chain_names.classify(
-            "Ictalurus melas", ["Ameiurus nebulosus"], [page, family], [], valid, {})
+            "Ictalurus melas", ["Ameiurus nebulosus"], [page, found], [], valid, {})
         self.assertEqual((r["verdict"], r["target"]), ("retarget", "Ameiurus melas"))
         page = esch.fetch_records(self.client, genus="Antennarius", species="striatus")
         r = verify_chain_names.classify(
             "Antennarius striatus", ["Antennarius scaber"], [page], [], valid, {})
         self.assertEqual((r["verdict"], r["target"]), ("prior_edition", "Antennarius scaber"))
         self.assertEqual(r["afs_editions"], ["6th", "7th"])
+
+    def test_phrase_search_finds_a_name_spelled_unlike_its_entry(self):
+        # "saltatrix, Perca" is now Kyphosus sectatrix and was once "Valid as
+        # Kyphosus sectator": neither of its own epithets is "sectator".
+        found = esch.fetch_records(self.client, q="Kyphosus sectator", phrase="true")
+        r = verify_chain_names.classify("Kyphosus sectator", ["Kyphosus bigibbus"], [[], found],
+                                        [], {"Kyphosus sectatrix"}, {})
+        self.assertEqual((r["verdict"], r["target"]), ("retarget", "Kyphosus sectatrix"))
+
+    def test_species_page_is_one_request(self):
+        before = self.client.requests
+        records = esch.fetch_records(self.client, genus="Ameiurus", species="nebulosus")
+        self.assertEqual(self.client.requests - before, 1)
+        self.assertTrue(all(r["status_history"] for r in records))
 
     def test_extralimital_statuses_in_one_request(self):
         before = self.client.requests

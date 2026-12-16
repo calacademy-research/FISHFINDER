@@ -15,9 +15,10 @@ Setup:
 ECOF_API_URL overrides the base URL (for a test instance).
 
 Limits are per key. Researcher access: 60 requests a minute, 5,000 a day and
-10,000 names in any 30 days. Project access: 120, 20,000 and 100,000. A request
-for one record counts one name; a list counts one per record returned; a name
-check counts one per name.
+10,000 records in any 30 days. Project access: 120, 20,000 and 100,000. A
+record is a species name, genus name or reference; it counts once per day
+however often it is returned, and a name sent to the name check that matches
+nothing counts as one.
 
 The client paces itself to the per-minute limit, from the X-RateLimit headers
 and, when the API still answers 429 for the minute, its Retry-After. Any other
@@ -33,7 +34,7 @@ import requests
 API_URL = os.environ.get(
     "ECOF_API_URL", "https://collections.calacademy.org/ecof/data").rstrip("/")
 MATCH_BATCH   = 500   # names per POST /v1/names/match (the API's maximum)
-PER_PAGE      = 500   # records per page of a list (the API's maximum)
+PER_PAGE      = 200   # full records per page of a list (the API's maximum)
 MAX_RETRIES   = 3     # retries on connection failure
 RETRY_BACKOFF = 10    # seconds for first retry; doubles each attempt
 USER_AGENT = (
@@ -77,38 +78,33 @@ class Client:
                 time.sleep(wait)
                 wait *= 2
         self.requests += 1
-        retry_after = int(r.headers.get("Retry-After", 0))
-        if r.status_code == 429 and 0 < retry_after <= 60:   # the per-minute limit
-            time.sleep(retry_after + 1)
-            return self._request(method, path, **kwargs)
         if not r.ok:
-            raise ApiError(_explain(r))
+            error = _error(r)
+            if error.get("code") == "requests_per_minute":
+                time.sleep(error["retry_after"] + 1)
+                return self._request(method, path, **kwargs)
+            raise ApiError(_explain(r, error))
         self._minute_left = int(r.headers["X-RateLimit-Remaining"])
         self._minute_reset = int(r.headers["X-RateLimit-Reset"])
         return r.json()
 
     def species(self, **params) -> list[dict]:
-        """GET /v1/species: every record matching `params`, all pages.
+        """GET /v1/species: every record matching `params`, in full, all pages.
 
         genus + species match a name as described or as a current name, which is
-        what the catalog's own species search returns. Records in a list carry no
-        status history; species_record() does.
+        what the catalog's own species search returns. q searches the text the
+        catalog site's search reads; with phrase=True the words must be adjacent.
+        detail=true makes each result the full record, status_history included.
         """
         out, page = [], 1
         while True:
-            body = self._request("GET", "species",
-                                 params={**params, "page": page, "per_page": PER_PAGE})
+            body = self._request("GET", "species", params={
+                **params, "detail": "true", "page": page, "per_page": PER_PAGE})
             out += body["results"]
             self.records += len(body["results"])
             if len(out) >= body["total"]:
                 return out
             page += 1
-
-    def species_record(self, species_id: int) -> dict:
-        """GET /v1/species/{id}: one record, with status_history."""
-        record = self._request("GET", f"species/{species_id}")["result"]
-        self.records += 1
-        return record
 
     def match_names(self, names: list[str]) -> dict[str, list[dict]]:
         """POST /v1/names/match: {name: its records}, MATCH_BATCH names a request.
@@ -127,23 +123,25 @@ class Client:
         return out
 
 
-def _explain(r: requests.Response) -> str:
-    """One line for a refused request, built from what the API returned."""
+def _error(r: requests.Response) -> dict:
+    """The API's error object: {"code": ..., "message": ..., and more by code}."""
     try:
-        detail = r.json()["detail"]
-    except (ValueError, KeyError):
-        detail = r.text[:200]
-    msg = f"HTTP {r.status_code} from {r.url}: {detail}"
+        return r.json()["error"]
+    except (ValueError, KeyError, TypeError):
+        return {"code": "", "message": r.text[:200]}
+
+
+def _explain(r: requests.Response, error: dict) -> str:
+    """One message for a refused request, built from what the API returned."""
+    msg = f"HTTP {r.status_code} from {r.url}: {error['message']}"
     if r.status_code == 401:
         msg += f"\nGet a key at {API_URL}/ and set ECOF_API_KEY."
     elif r.status_code == 429:
-        if "Retry-After" in r.headers:
-            secs = int(r.headers["Retry-After"])
-            at = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + secs))
-            msg += f"\nRetry after {at} ({secs} s from now)."
-        msg += ("\nLimits of this key: "
-                f"{r.headers.get('X-RateLimit-Limit', '?')} requests a minute, "
-                f"{r.headers.get('X-Daily-Limit', '?')} a day "
-                f"({r.headers.get('X-Daily-Remaining', '?')} left today). "
-                f"GET {API_URL}/v1/me shows the key's use.")
+        if "available_on" in error:
+            msg += f"\nRecords are available again on {error['available_on']} (UTC)."
+        elif "retry_after" in error:
+            at = time.strftime("%Y-%m-%d %H:%M",
+                               time.localtime(time.time() + error["retry_after"]))
+            msg += f"\nRetry after {at} ({error['retry_after']} s from now)."
+        msg += f"\nGET {API_URL}/v1/me shows the key's limits and use."
     return msg

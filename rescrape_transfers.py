@@ -3,7 +3,8 @@
 rescrape_transfers.py — Re-query genus-transfer species that returned empty
 results because Eschmeyer files them under the original description genus.
 
-Strategy: query the family for the epithet and take the matching entries.
+Strategy: query the family for the epithet and take the matching entries; if
+there are none, search the family's text for the name as a phrase.
 The catalog is read through the ECoF Data API (see ecof_api.py; set ECOF_API_KEY).
 
 This script rewrites data["synonyms"] wholesale, so it re-applies the 2025
@@ -30,19 +31,17 @@ EXTRALIMITAL_PATH = Path(__file__).parent / "extralimital_valids.json"
 
 def parse_for_genus_transfer(records: list[dict], target_genus: str, target_epithet: str) -> set[str]:
     """
-    Read the records of a family+epithet query for entries that reference the
-    target genus (AFS name). Collects the original genus as a synonym.
+    Read a family's records for entries that reference the target genus (AFS
+    name). Collects the original genus as a synonym.
     """
     # Entries described under our epithet in another genus.
     original_genera = {entry_genus(r) for r in records
                        if r["epithet"] == target_epithet and entry_genus(r) != target_genus}
 
     if not original_genera:
-        # Otherwise any entry some author treated as "Valid as <target_genus> <epithet>".
-        # The query returns the family's records whose original or current epithet
-        # is ours, not the whole family as the catalog's page did: the API has no
-        # search of status histories. An entry spelled differently in both places
-        # ("nevisense, Etheostoma", once "Valid as Percina nevisensis") is not found.
+        # Otherwise any entry some author treated as "Valid as <target_genus>
+        # <epithet>", whatever its own spelling ("nevisense, Etheostoma", once
+        # "Valid as Percina nevisensis").
         valid_as = re.compile(
             r'Valid as ' + re.escape(target_genus) + r' ' + re.escape(target_epithet))
         original_genera = {entry_genus(r) for r in records
@@ -86,8 +85,11 @@ def main():
             print("no family — skip")
             continue
 
-        original_genera = parse_for_genus_transfer(
-            fetch_records(client, family=family, species=epithet), genus, epithet)
+        # The family's records with our epithet, and those whose text has the
+        # AFS name as a phrase.
+        records = (fetch_records(client, family=family, species=epithet)
+                   + fetch_records(client, family=family, q=binomial, phrase="true"))
+        original_genera = parse_for_genus_transfer(records, genus, epithet)
 
         if original_genera:
             # Re-query with the original genus to get full synonym data

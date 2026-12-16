@@ -15,8 +15,8 @@ A. scaber in the Atlantic. Telling the two apart needs the name's own page.
 
 For each rejected name that nothing else in the map claims, this queries the
 catalog for the name (genus + species). If the name has no entry there, it
-queries the family of the target the chain proposed for records with the
-name's epithet. Then it reads the name's own entry:
+searches the catalog text for the name as a phrase, which finds an entry that
+was once treated as valid under it. Then it reads the name's own entry:
 
   restore        its current status resolves to the target the chain proposed
   retarget       it resolves to a different Names of Fishes species
@@ -33,7 +33,7 @@ decision made by a person and is never overwritten. scrape_eschmeyer.py applies
 restore, retarget and prior_edition when it builds the map.
 
 The catalog is read through the ECoF Data API (see ecof_api.py; set
-ECOF_API_KEY). Each name costs one request plus one per record returned. The
+ECOF_API_KEY). Each name costs one or two requests. The
 records go to eschmeyer_records/verify/ (gitignored), so --offline replays a
 parser change without the network, as --reparse does for the scrape.
 
@@ -118,8 +118,8 @@ def classify(name: str, chain_targets: list[str], pages: list[list[dict]],
              target_pages: list[list[dict]], valid_names, esch_to_afs: dict) -> dict:
     """Verdict for one rejected name.
 
-    pages         the records of the name's own query, then of the family
-                  query, in that order
+    pages         the records of the name's own query, then of the phrase
+                  search, in that order
     target_pages  the stored records of the chain targets. A Names of Fishes
                   list may have filed one of the target's nominal species
                   under this name there ("Synonym of X -- (Page et al. 2013)").
@@ -268,22 +268,13 @@ def main():
         pages = [page["records"]]
         if not own_entries(page["records"], name):
             # The name may be a combination the entry was neither described under
-            # nor bears now, which only its status history shows. The API cannot
-            # search status histories and returns them one record at a time, so
-            # this asks for the family's records with the name's epithet instead
-            # of the whole family. A combination whose epithet is spelled unlike
-            # both the original and the current one is missed; that only costs a
-            # "review".
-            #
-            # The family comes from the List's record for the chain target. Where
-            # the catalog divides a family differently (Gobiidae vs Oxudercidae,
-            # see classification_crosscheck.json) the listing can miss the entry;
-            # that too only costs a "review".
-            family = valid.get(chain_targets[0], {}).get("family", "")
-            fam = (fetch(f"_family_{family}_{epithet}", family=family, species=epithet)
-                   if family else None)
-            if fam is not None:
-                pages.append(fam["records"])
+            # nor bears now, which only its status history shows ("saltatrix,
+            # Perca ... Valid as Kyphosus sectator"). Search the catalog text for
+            # the name as a phrase; own_entries() then keeps only entries some
+            # author treated as valid under it.
+            found = fetch("_phrase_" + name, q=name, phrase="true")
+            if found is not None:
+                pages.append(found["records"])
         target_pages = [p["records"] for p in map(esch.load_records, chain_targets) if p]
         rec = classify(name, chain_targets, pages, target_pages, valid, esch_to_afs)
         rec["verified"] = f"{page['fetched']} (Eschmeyer's Catalog of Fishes)"
