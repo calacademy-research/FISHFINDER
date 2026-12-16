@@ -33,7 +33,7 @@ decision made by a person and is never overwritten. scrape_eschmeyer.py applies
 restore, retarget and prior_edition when it builds the map.
 
 The catalog is read through the ECoF Data API (see ecof_api.py; set
-ECOF_API_KEY). Each name costs one or two requests. The
+ECOF_API_KEY). Each name costs one to three requests. The
 records go to eschmeyer_records/verify/ (gitignored), so --offline replays a
 parser change without the network, as --reparse does for the scrape.
 
@@ -251,17 +251,20 @@ def main():
     client = None
 
     def fetch(key, **params):
+        """The name's own records, or with `params` the records of a list query."""
         nonlocal client
         page = load_page(key)
         if page is not None or offline:
             return page
         client = client or ecof_api.Client()
-        return save_page(key, params, esch.fetch_records(client, **params), today)
+        records = (esch.fetch_records(client, **params) if params
+                   else esch.fetch_pages(client, [key])[key])
+        return save_page(key, params, records, today)
 
     recs, missing = {}, []
     for i, (name, chain_targets) in enumerate(todo.items(), 1):
         genus, epithet = name.split(" ", 1)
-        page = fetch(name, genus=genus, species=epithet)
+        page = fetch(name)
         if page is None:
             missing.append(name)
             continue

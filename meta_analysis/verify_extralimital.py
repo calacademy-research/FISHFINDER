@@ -64,9 +64,9 @@ def name_statuses(client, names):
     that genus gets three empty lists.
     """
     out = {}
-    for name, records in client.match_names(names).items():
+    for name, row in client.match_names(names).items():
         by_status = {"Valid": [], "Synonym": [], "Uncertain": []}
-        for r in records:
+        for r in row["matches"]:
             if r["status"] in by_status and r["current_name"]:
                 by_status[r["status"]].append(" ".join(r["current_name"].split()[:2]))
         out[name] = (by_status["Valid"], by_status["Synonym"], by_status["Uncertain"])

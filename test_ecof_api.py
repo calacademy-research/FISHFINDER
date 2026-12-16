@@ -54,7 +54,7 @@ class TestCatalogAccess(unittest.TestCase):
     def test_species_page(self):
         # Strict synonyms, a subspecies entry, an older combination from the
         # status history, and a placement the chain gate must refuse.
-        records = esch.fetch_records(self.client, genus="Ameiurus", species="nebulosus")
+        records = esch.fetch_pages(self.client, ["Ameiurus nebulosus"])["Ameiurus nebulosus"]
         r = esch.parse_records(records, "Ameiurus", "nebulosus")
         self.assertEqual(r["current_name"], "Ameiurus nebulosus")
         for name in ("Pimelodus pullus", "Pimelodus nebulosus", "Ictalurus nebulosus"):
@@ -65,7 +65,7 @@ class TestCatalogAccess(unittest.TestCase):
 
     def test_other_genus_placements(self):
         # "terraenovae, Squalus" was also "Valid as Scoliodon terraenovae".
-        records = esch.fetch_records(self.client, genus="Rhizoprionodon", species="terraenovae")
+        records = esch.fetch_pages(self.client, ["Rhizoprionodon terraenovae"])["Rhizoprionodon terraenovae"]
         r = esch.parse_records(records, "Rhizoprionodon", "terraenovae")
         self.assertTrue(r["valid"])
         self.assertIn("Squalus terraenovae", r["synonyms"])
@@ -74,15 +74,17 @@ class TestCatalogAccess(unittest.TestCase):
     def test_genus_transfer_fallback(self):
         # The catalog has no Alburnops bairdi; it is Notropis bairdi there, and
         # the status history records the Alburnops placement.
+        page = esch.fetch_pages(self.client, ["Alburnops bairdi"])["Alburnops bairdi"]
         entry, records, retry_genus = esch.query_species(
-            self.client, "Alburnops", "bairdi", "(Hubbs & Ortenburger, 1929)", "Leuciscidae")
+            self.client, "Alburnops", "bairdi", "(Hubbs & Ortenburger, 1929)", "Leuciscidae", page)
         self.assertEqual(retry_genus, "Notropis")
         self.assertIn("Notropis bairdi", entry["synonyms"])
         self.assertTrue(records)
 
     def test_unknown_name_is_an_empty_entry(self):
+        page = esch.fetch_pages(self.client, ["Zzyzx nonexistens"])["Zzyzx nonexistens"]
         entry, records, retry_genus = esch.query_species(
-            self.client, "Zzyzx", "nonexistens", "Smith, 1900", "Leuciscidae")
+            self.client, "Zzyzx", "nonexistens", "Smith, 1900", "Leuciscidae", page)
         self.assertEqual(records, [])
         self.assertEqual((entry["current_name"], entry["synonyms"]), ("", []))
 
@@ -93,13 +95,13 @@ class TestCatalogAccess(unittest.TestCase):
         # striatus is valid elsewhere, but the 6th and 7th edition lists used it
         # for what is now A. scaber.
         valid = {"Ameiurus melas", "Ameiurus nebulosus", "Antennarius scaber"}
-        page = esch.fetch_records(self.client, genus="Ictalurus", species="melas")
+        page = esch.fetch_pages(self.client, ["Ictalurus melas"])["Ictalurus melas"]
         self.assertEqual(verify_chain_names.own_entries(page, "Ictalurus melas"), [])
         found = esch.fetch_records(self.client, q="Ictalurus melas", phrase="true")
         r = verify_chain_names.classify(
             "Ictalurus melas", ["Ameiurus nebulosus"], [page, found], [], valid, {})
         self.assertEqual((r["verdict"], r["target"]), ("retarget", "Ameiurus melas"))
-        page = esch.fetch_records(self.client, genus="Antennarius", species="striatus")
+        page = esch.fetch_pages(self.client, ["Antennarius striatus"])["Antennarius striatus"]
         r = verify_chain_names.classify(
             "Antennarius striatus", ["Antennarius scaber"], [page], [], valid, {})
         self.assertEqual((r["verdict"], r["target"]), ("prior_edition", "Antennarius scaber"))
@@ -113,11 +115,19 @@ class TestCatalogAccess(unittest.TestCase):
                                         [], {"Kyphosus sectatrix"}, {})
         self.assertEqual((r["verdict"], r["target"]), ("retarget", "Kyphosus sectatrix"))
 
-    def test_species_page_is_one_request(self):
+    def test_many_species_are_one_request(self):
         before = self.client.requests
-        records = esch.fetch_records(self.client, genus="Ameiurus", species="nebulosus")
+        pages = esch.fetch_pages(self.client, ["Ameiurus nebulosus", "Salmo trutta"])
         self.assertEqual(self.client.requests - before, 1)
-        self.assertTrue(all(r["status_history"] for r in records))
+        for records in pages.values():
+            self.assertTrue(all(r["status_history"] for r in records))
+
+    def test_record_described_under_the_name_but_now_another_is_read_too(self):
+        # Pimelodus pullus is nobody's current name; its own record must still
+        # arrive with its status history.
+        records = esch.fetch_pages(self.client, ["Pimelodus pullus"])["Pimelodus pullus"]
+        self.assertEqual([r["current_name"] for r in records], ["Ameiurus nebulosus"])
+        self.assertIn("Ictalurus melas", records[0]["status_history"])
 
     def test_extralimital_statuses_in_one_request(self):
         before = self.client.requests

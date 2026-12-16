@@ -39,14 +39,22 @@ lines, and their tests are kept.
 
 import unittest
 
-from scrape_eschmeyer import apply_chain_verdicts, entry_genus, parse_records, status_text
+from scrape_eschmeyer import (apply_chain_verdicts, entry_genus, is_trinomial, parse_records,
+                              status_text)
 from verify_chain_names import classify, own_entries
 
 
-def record(epithet, described_in, status, current_name, history=None, rank="species"):
-    """A catalog record with the fields the parser reads."""
-    return {"epithet": epithet, "described_in": described_in, "rank": rank,
-            "status": status, "current_name": current_name, "status_history": history}
+PHRASES = {"Valid": "Valid as", "Synonym": "Synonym of", "Uncertain": "Uncertain as"}
+
+
+def record(epithet, described_in, status, current_name, history=None, rank_word=None):
+    """A catalog record with the fields the parser reads. `rank_word` is the
+    "var." or "forma" the catalog prints for a variety."""
+    return {"epithet": epithet, "described_in": described_in,
+            "infrasubspecific_rank": rank_word, "status": status,
+            "current_name": current_name, "status_history": history,
+            "current_status_text": (f"{PHRASES[status]} *{current_name}* (Author 1900)."
+                                    if status else None)}
 
 
 class TestRecordFields(unittest.TestCase):
@@ -59,12 +67,17 @@ class TestRecordFields(unittest.TestCase):
     def test_trinomial(self):
         # Defect 2: "hawaiensis, Argyropelecus lynchus Schultz [L. P.] 1961".
         self.assertEqual(entry_genus(record("hawaiensis", "Argyropelecus lynchus", "Synonym",
-                                            "Argyropelecus sladeni", rank="subspecies")),
+                                            "Argyropelecus sladeni")),
                          "Argyropelecus")
 
     def test_subgenus_parenthetical(self):
-        self.assertEqual(entry_genus(record("rhina", "Raja (Beringraja)", "Valid",
-                                            "Caliraja rhina")), "Raja")
+        r = record("rhina", "Raja (Beringraja)", "Valid", "Caliraja rhina")
+        self.assertEqual(entry_genus(r), "Raja")
+        self.assertFalse(is_trinomial(r))
+
+    def test_parent_species_makes_a_trinomial(self):
+        self.assertTrue(is_trinomial(record("hawaiensis", "Argyropelecus lynchus", "Synonym",
+                                            "Argyropelecus sladeni")))
 
     def test_status_text_drops_italic_marks_and_adds_current_status(self):
         r = record("pullus", "Pimelodus", "Synonym", "Ameiurus nebulosus",
@@ -72,7 +85,7 @@ class TestRecordFields(unittest.TestCase):
         self.assertEqual(
             status_text(r),
             "▌Synonym of Ictalurus melas (Rafinesque 1820) -- (La Rivers 1994:494 [ref. 23389])."
-            " Current status: Synonym of Ameiurus nebulosus")
+            " Current status: Synonym of Ameiurus nebulosus (Author 1900).")
 
     def test_record_with_no_status_has_no_current_status_line(self):
         self.assertEqual(status_text(record("niger", "Stomias", None, None)), "")
@@ -104,7 +117,7 @@ class TestTrinomialRecovery(unittest.TestCase):
 
     def test_subspecies_entry_yields_synonym(self):
         records = [record("hawaiensis", "Argyropelecus lynchus", "Synonym",
-                          "Argyropelecus sladeni", rank="subspecies")]
+                          "Argyropelecus sladeni")]
         r = parse_records(records, "Argyropelecus", "sladeni")
         self.assertIn("Argyropelecus hawaiensis", r["synonyms"])
         self.assertIn("Argyropelecus hawaiensis", r["from_trinomial"])
@@ -113,7 +126,7 @@ class TestTrinomialRecovery(unittest.TestCase):
         # "Salmo lacustris var. rhenana" must not become "Salmo rhenana". The
         # older combination its status history cites is still collected.
         records = [record("rhenana", "Salmo lacustris", "Synonym", "Salmo trutta",
-                          "▌Synonym of *Trutta trutta* (Linnaeus 1758) -- (x).", rank="variety")]
+                          "▌Synonym of *Trutta trutta* (Linnaeus 1758) -- (x).", rank_word="var.")]
         r = parse_records(records, "Salmo", "trutta")
         self.assertEqual(r["synonyms"], ["Trutta trutta"])
         self.assertEqual(r["from_trinomial"], [])
@@ -210,7 +223,7 @@ class TestChainVerification(unittest.TestCase):
     def test_variety_entry_is_the_names_own_entry(self):
         # "pilchardus, Clupea harengus var." is Sardina pilchardus's own entry.
         page = [record("pilchardus", "Clupea harengus", "Valid", "Sardina pilchardus",
-                       rank="variety")]
+                       rank_word="var.")]
         r = classify("Sardina pilchardus", ["Sardinops sagax"], [page], [], VALID, {})
         self.assertEqual((r["verdict"], r["catalog_status"]),
                          ("remove", "Valid as Sardina pilchardus"))

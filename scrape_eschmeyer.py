@@ -17,13 +17,12 @@ Results are cached two ways, and the distinction matters:
 Only the second lets a parser fix be replayed offline (--reparse). The first
 alone does not: it already contains whatever the old parser produced.
 
-Interrupted runs resume cleanly from either. A species costs one request, which
-returns its records in full. A cold run over all ~5,200 species is about 5,300
-requests and 12,500 records. That is more than Researcher access allows (5,000
-requests a day, 10,000 records in 30 days); it needs Project access, where it
-takes about 45 minutes at 120 requests a minute. When a limit is reached the
-run stops with the API's message, and the next run resumes from the cache. With
-a warm cache only the new binomials are fetched.
+Interrupted runs resume cleanly from either. Species are queried 200 to a
+request, so a cold run over all ~5,200 species is about 150 requests and takes
+a few minutes. It returns about 12,500 records, which is more than Researcher
+access allows in 30 days (10,000); a full run needs Project access. When a
+limit is reached the run stops with the API's message, and the next run resumes
+from the cache. With a warm cache only the new binomials are fetched.
 
 Re-applies the 2025 Addenda overlay (addenda_overlay.apply_synonyms) after
 rebuilding the map — without it a scrape silently reverts the addenda's
@@ -79,31 +78,46 @@ CHAIN_VERDICTS_APPLIED = {"restore", "retarget", "prior_edition"}
 # offline via --reparse.
 RECORD_CACHE_DIR = Path(__file__).parent / "eschmeyer_records"
 
-SAVE_EVERY = 50      # write eschmeyer_cache.json every N species
 
 # What is kept of each record: the fields the parsers read (family is for
 # verify_classification.py), and the author and year so a stored file can be
 # read by a person.
-RECORD_FIELDS = ("id", "epithet", "described_in", "rank", "author", "year",
-                 "status", "current_name", "family", "status_history")
-
-# A record's `status`, in the words the catalog's species page prints after
-# "Current status:". Records with any other status have no such line.
-STATUS_PHRASES = {"Valid": "Valid as", "Synonym": "Synonym of", "Uncertain": "Uncertain as"}
+RECORD_FIELDS = ("id", "epithet", "described_in", "infrasubspecific_rank", "author", "year",
+                 "status", "current_name", "family", "status_history", "current_status_text")
 
 
 # ── Fetch ─────────────────────────────────────────────────────────────────────
 
+def _kept(record: dict) -> dict:
+    return {k: record[k] for k in RECORD_FIELDS}
+
+
+def fetch_pages(client: ecof_api.Client, binomials: list[str]) -> dict[str, list[dict]]:
+    """
+    {binomial: its catalog records}, for many names in one request per 200.
+
+    A name's records are what the catalog's own species search shows for it: the
+    records it is the current name of, and the records described under it. The
+    name check returns the first group in full. Of the second it returns a
+    summary, so a record described under the name that now bears another
+    (a homonym, or a List name the catalog treats as a synonym) is read by id.
+    """
+    pages = {}
+    for binomial, row in client.match_names(binomials, records=True).items():
+        records = row["records"]
+        have = {r["id"] for r in records}
+        records += [client.species_record(m["id"]) for m in row["matches"] if m["id"] not in have]
+        pages[binomial] = [_kept(r) for r in records]
+    return pages
+
+
 def fetch_records(client: ecof_api.Client, **query) -> list[dict]:
     """
-    The catalog's records for one species query, each with its status history.
-
-    genus + species returns what the catalog's own species search shows for that
-    name: the records described under it and the records it is the current name
-    of. family + species returns the family's records with that epithet. q with
-    phrase=True returns the records whose text has those words together.
+    The catalog's records for one list query, in full. family + species returns
+    the family's records with that epithet. q with phrase="true" returns the
+    records whose text, as the catalog site searches it, has those words together.
     """
-    return [{k: record[k] for k in RECORD_FIELDS} for record in client.species(**query)]
+    return [_kept(r) for r in client.species(**query)]
 
 
 # ── Parse ─────────────────────────────────────────────────────────────────────
@@ -153,15 +167,20 @@ def status_text(record: dict) -> str:
         [ref. 23389]). ▌Synonym of Ameiurus nebulosus (Lesueur 1819) -- (Ferraris
         2007:205 [ref. 29155]). Current status: Synonym of Ameiurus nebulosus
 
-    Each ▌ bullet of status_history is one author's placement. The API marks
-    italics with asterisks, which are dropped. The closing line is built from
-    the record's `status` and `current_name` fields.
+    Each ▌ bullet of status_history is one author's placement. The closing line
+    is the record's current_status_text. The API marks italics with asterisks,
+    which are dropped.
     """
-    text = (record["status_history"] or "").replace("*", "")
-    phrase = STATUS_PHRASES.get(record["status"])
-    if phrase and record["current_name"]:
-        text += f" Current status: {phrase} {record['current_name']}"
-    return text
+    text = record["status_history"] or ""
+    if record["current_status_text"]:
+        text += f" Current status: {record['current_status_text']}"
+    return text.replace("*", "")
+
+
+def is_trinomial(record: dict) -> bool:
+    """True for a subspecies or variety: described_in names a parent species
+    after the genus ("Argyropelecus lynchus"), not only a subgenus."""
+    return len(re.sub(r'\([^)]*\)', '', record["described_in"]).split()) > 1
 
 
 def _edit_distance(a: str, b: str) -> int:
@@ -201,14 +220,18 @@ def parse_records(records: list[dict], target_genus: str, target_species: str) -
     EPITHET = r'[a-z]+(?:-[a-z]+)*'
 
     # One (epithet, genus, rank, status lines) per record, and the status lines
-    # of the whole query for the rules that read across entries.
+    # of the whole query for the rules that read across entries. Rank is
+    # "variety" when the catalog prints a rank word (var., forma, natio),
+    # "subspecies" for any other trinomial, else "species".
     #
-    # A record of rank "variety" (a variety or form, "Salmo lacustris var.
-    # rhenana") contributes no name of its own: flattened to "Salmo rhenana" it
-    # is a binomial nobody published. Its status lines are still read for the
-    # historical chain. That is what parsing the catalog's pages did, where a
-    # "var." header was never recognized.
-    entries = [(r["epithet"], entry_genus(r), r["rank"], status_text(r)) for r in records]
+    # A variety ("Salmo lacustris var. rhenana") contributes no name of its own:
+    # flattened to "Salmo rhenana" it is a binomial nobody published. Its status
+    # lines are still read for the historical chain. That is what parsing the
+    # catalog's pages did, where a "var." header was never recognized.
+    entries = [(r["epithet"], entry_genus(r),
+                "variety" if r["infrasubspecific_rank"] else
+                "subspecies" if is_trinomial(r) else "species",
+                status_text(r)) for r in records]
     text = " ".join(e[3] for e in entries)
 
     # "Current status: Valid as Genus species"
@@ -354,13 +377,13 @@ def _find_original_genus(
     return None
 
 
-def query_species(client: ecof_api.Client, genus: str, epithet: str,
-                  author: str, family: str) -> tuple[dict, list[dict], str | None]:
+def query_species(client: ecof_api.Client, genus: str, epithet: str, author: str,
+                  family: str, records: list[dict]) -> tuple[dict, list[dict], str | None]:
     """
-    Query the catalog for one List species. Returns its parsed entry, the records
-    it was parsed from, and the genus the transfer fallback retried under (or None).
+    Parse one List species from `records`, its entry in fetch_pages(). Returns its
+    parsed entry, the records it was parsed from, and the genus the transfer
+    fallback retried under (or None).
     """
-    records = fetch_records(client, genus=genus, species=epithet)
     entry = parse_records(records, genus, epithet)
     retry_genus = None
 
@@ -370,10 +393,10 @@ def query_species(client: ecof_api.Client, genus: str, epithet: str,
         orig_genus = _find_original_genus(family, epithet, genus, client)
         if orig_genus:
             print(f"(retry as {orig_genus}) ", end="", flush=True)
-            records = fetch_records(client, genus=orig_genus, species=epithet)
+            old_binomial = f"{orig_genus} {epithet}"
+            records = fetch_pages(client, [old_binomial])[old_binomial]
             entry = parse_records(records, genus, epithet)
             retry_genus = orig_genus
-            old_binomial = f"{orig_genus} {epithet}"
             if old_binomial not in entry["synonyms"] and old_binomial != f"{genus} {epithet}":
                 entry["synonyms"].append(old_binomial)
 
@@ -484,29 +507,32 @@ def main():
     # cache is saved first, so the next run resumes where this one stopped.
     try:
         client = ecof_api.Client() if remaining else None
-        for i, binomial in enumerate(remaining, 1):
-            genus, epithet = binomial.split(" ", 1)
-            print(f"[{i}/{len(remaining)}] {binomial} ...", end=" ", flush=True)
+        for start in range(0, len(remaining), ecof_api.RECORDS_BATCH):
+            batch = remaining[start:start + ecof_api.RECORDS_BATCH]
+            pages = fetch_pages(client, batch)
+            for i, binomial in enumerate(batch, start + 1):
+                genus, epithet = binomial.split(" ", 1)
+                print(f"[{i}/{len(remaining)}] {binomial} ...", end=" ", flush=True)
 
-            # For a pre-addenda name there is no valid_names record of its own, so
-            # fall back to its post-addenda counterpart's author/family — otherwise
-            # the genus-transfer fallback never fires and the species keeps zero
-            # synonyms.
-            meta = data["valid_names"].get(binomial)
-            if meta is None:
-                meta = data["valid_names"].get(post_addenda.get(binomial, ""), {})
-            entry, records, used_retry_genus = query_species(
-                client, genus, epithet, meta.get("author", ""), meta.get("family", ""))
+                # For a pre-addenda name there is no valid_names record of its
+                # own, so fall back to its post-addenda counterpart's
+                # author/family — otherwise the genus-transfer fallback never
+                # fires and the species keeps zero synonyms.
+                meta = data["valid_names"].get(binomial)
+                if meta is None:
+                    meta = data["valid_names"].get(post_addenda.get(binomial, ""), {})
+                entry, records, used_retry_genus = query_species(
+                    client, genus, epithet, meta.get("author", ""), meta.get("family", ""),
+                    pages[binomial])
 
-            # Store the records that produced this entry, so --reparse is faithful.
-            save_records(binomial, genus, epithet, records, used_retry_genus)
-            cache[binomial] = entry
-            status = "valid" if entry["valid"] else f"→ {entry['current_name'] or '?'}"
-            print(f"{status}  ({len(entry['synonyms'])} synonyms)")
+                # Store the records that produced this entry, so --reparse is faithful.
+                save_records(binomial, genus, epithet, records, used_retry_genus)
+                cache[binomial] = entry
+                status = "valid" if entry["valid"] else f"→ {entry['current_name'] or '?'}"
+                print(f"{status}  ({len(entry['synonyms'])} synonyms)")
 
-            if i % SAVE_EVERY == 0:
-                _save_cache(cache)
-                print(f"  [cache saved — {len(cache)} entries total]")
+            _save_cache(cache)
+            print(f"  [cache saved — {len(cache)} entries total]")
     except ecof_api.ApiError as e:
         _save_cache(cache)
         print(f"\nERROR: {e}", file=sys.stderr)

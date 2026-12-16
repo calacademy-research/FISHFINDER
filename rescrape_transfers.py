@@ -22,7 +22,7 @@ from pathlib import Path
 
 import addenda_overlay
 import ecof_api
-from scrape_eschmeyer import entry_genus, fetch_records, parse_records, status_text
+from scrape_eschmeyer import entry_genus, fetch_pages, fetch_records, parse_records, status_text
 
 DATA_PATH  = Path(__file__).parent / "fishfinder" / "data" / "fish_names.json"
 CACHE_PATH = Path(__file__).parent / "eschmeyer_cache.json"
@@ -95,10 +95,9 @@ def main():
             # Re-query with the original genus to get full synonym data
             orig_genus = sorted(original_genera)[0]
             print(f"\n  retrying as {orig_genus} {epithet} ...", end=" ", flush=True)
-            entry = parse_records(
-                fetch_records(client, genus=orig_genus, species=epithet), genus, epithet)
-            # Also add the original genus placement as a synonym
             old_binomial = f"{orig_genus} {epithet}"
+            entry = parse_records(fetch_pages(client, [old_binomial])[old_binomial], genus, epithet)
+            # Also add the original genus placement as a synonym
             if old_binomial not in entry["synonyms"] and old_binomial != binomial:
                 entry["synonyms"].append(old_binomial)
             cache[binomial] = entry

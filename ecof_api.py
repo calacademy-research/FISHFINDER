@@ -18,7 +18,8 @@ Limits are per key. Researcher access: 60 requests a minute, 5,000 a day and
 10,000 records in any 30 days. Project access: 120, 20,000 and 100,000. A
 record is a species name, genus name or reference; it counts once per day
 however often it is returned, and a name sent to the name check that matches
-nothing counts as one.
+nothing counts as one. A response that would pass the 30-day limit is refused
+whole.
 
 The client paces itself to the per-minute limit, from the X-RateLimit headers
 and, when the API still answers 429 for the minute, its Retry-After. Any other
@@ -34,6 +35,7 @@ import requests
 API_URL = os.environ.get(
     "ECOF_API_URL", "https://collections.calacademy.org/ecof/data").rstrip("/")
 MATCH_BATCH   = 500   # names per POST /v1/names/match (the API's maximum)
+RECORDS_BATCH = 200   # names per request when it also returns their records
 PER_PAGE      = 200   # full records per page of a list (the API's maximum)
 MAX_RETRIES   = 3     # retries on connection failure
 RETRY_BACKOFF = 10    # seconds for first retry; doubles each attempt
@@ -106,20 +108,29 @@ class Client:
                 return out
             page += 1
 
-    def match_names(self, names: list[str]) -> dict[str, list[dict]]:
-        """POST /v1/names/match: {name: its records}, MATCH_BATCH names a request.
+    def species_record(self, species_id: int) -> dict:
+        """GET /v1/species/{id}: one record in full."""
+        record = self._request("GET", f"species/{species_id}")["result"]
+        self.records += 1
+        return record
 
-        A binomial matches the records described under exactly that name and the
-        valid species that currently bear it. It does not return that species'
-        synonyms.
+    def match_names(self, names: list[str], records: bool = False) -> dict[str, dict]:
+        """POST /v1/names/match: {name: its result row}, in as few requests as allowed.
+
+        row["matches"] are the records described under exactly that name and the
+        valid species that currently bears it, in summary. With records=True,
+        row["records"] is the full record, status history included, of every name
+        whose current name is the input, whatever its status.
         """
+        batch = RECORDS_BATCH if records else MATCH_BATCH
         out = {}
-        for i in range(0, len(names), MATCH_BATCH):
+        for i in range(0, len(names), batch):
             body = self._request("POST", "names/match",
-                                 json={"names": names[i:i + MATCH_BATCH]})
+                                 params={"include": "records"} if records else None,
+                                 json={"names": names[i:i + batch]})
             for row in body["results"]:
-                out[row["input"]] = row["matches"]
-                self.records += max(1, len(row["matches"]))
+                out[row["input"]] = row
+                self.records += max(1, len(row["matches"]), len(row.get("records", [])))
         return out
 
 
@@ -139,6 +150,9 @@ def _explain(r: requests.Response, error: dict) -> str:
     elif r.status_code == 429:
         if "available_on" in error:
             msg += f"\nRecords are available again on {error['available_on']} (UTC)."
+            if "records_remaining" in error:
+                msg += (f" The request needed {error['records_requested']} records;"
+                        f" {error['records_remaining']} are left.")
         elif "retry_after" in error:
             at = time.strftime("%Y-%m-%d %H:%M",
                                time.localtime(time.time() + error["retry_after"]))
