@@ -25,15 +25,15 @@ Two sections, written to classification_crosscheck.json (committed):
             own pages give. An unexplained difference fails the run (exit 1),
             as does a known difference that no longer occurs.
   families  Informational. Each species' family against the one on its own
-            catalog page (eschmeyer_text/, no network), grouped by pair. Every
+            catalog record (eschmeyer_records/, no network), grouped by pair. Every
             pair today is a whole-genus split the catalog makes and the 8th
             edition does not. A parse error would show up as a new pair.
 
-The fetched page is stored at eschmeyer_text/classification.html.gz (gitignored),
+The fetched page is stored at eschmeyer_records/classification.html.gz (gitignored),
 so --offline replays a change to the database without the network.
 
 Usage:
-  uv run --with requests --with beautifulsoup4 python verify_classification.py
+  uv run --with requests python verify_classification.py
       --offline   reuse the stored page
 """
 
@@ -47,21 +47,19 @@ from pathlib import Path
 
 import requests
 
+import ecof_api
 import scrape_eschmeyer as esch
 
 ROOT      = Path(__file__).parent
 DB_PATH   = ROOT / "fishfinder" / "data" / "fish_names.json"
 OVERLAY   = ROOT / "addenda_changes.json"
 OUT_PATH  = ROOT / "classification_crosscheck.json"
-PAGE_PATH = esch.TEXT_CACHE_DIR / "classification.html.gz"
+PAGE_PATH = esch.RECORD_CACHE_DIR / "classification.html.gz"
 PAGE_URL  = "https://www.calacademy.org/eschmeyers-catalog-of-fishes-classification"
 
 # "<li>Order <strong>Characiformes</strong>" — one rank per list item.
 RANK_RE = re.compile(r"<li>\s*(Class|Order|Suborder|Family|Subfamily)\s+<strong>\s*"
                      r"([A-Z][a-z]+)\s*</strong>")
-# "... Current status: Valid as Arcos nudus (Linnaeus 1758). Gobiesocidae: Gobiesocinae."
-STATUS_RE = re.compile(r"Current status: Valid as ([A-Z][a-z]+ [a-z-]+)[^.]*?\d{4}\)?\.\s+"
-                       r"([A-Z][a-z]+idae)\b")
 
 _PERCIFORMES = ("The 8th edition keeps this family in Perciformes. Appendix 1 (p. 243) "
                 "moves only Acanthuridae, Chaetodontidae, Ephippidae, Lobotidae, "
@@ -115,7 +113,7 @@ def fetch_page(offline: bool) -> tuple[str, str]:
         with gzip.open(PAGE_PATH, "rt", encoding="utf-8") as f:
             stored = json.load(f)
         return stored["html"], stored["accessed"]
-    resp = requests.get(PAGE_URL, headers=esch.HEADERS, timeout=60)
+    resp = requests.get(PAGE_URL, headers={"User-Agent": ecof_api.USER_AGENT}, timeout=60)
     resp.raise_for_status()
     resp.encoding = "utf-8"
     accessed = datetime.date.today().isoformat()
@@ -140,20 +138,21 @@ def catalog_orders(html: str) -> dict[str, str]:
 
 
 def page_families(valid_names: dict, renames: dict) -> dict[str, str]:
-    """binomial -> the family on its own catalog page, where one is found.
+    """binomial -> the family of its own catalog record, where one is found.
 
-    A renamed species may only have a page under its pre-addenda name, which is
-    how the catalog keys it."""
+    A renamed species may only have a record under its pre-addenda name, which
+    is how the catalog keys it."""
     out = {}
     for name in valid_names:
         hits = collections.Counter()
         for key in (name, renames.get(name)):
-            page = esch.load_text(key) if key else None
+            page = esch.load_records(key) if key else None
             if page is None:
                 continue
-            for m in STATUS_RE.finditer(page["text"]):
-                if m.group(1) in (name, key):
-                    hits[m.group(2)] += 1
+            for r in page["records"]:
+                if (r["status"] == "Valid" and r["family"]
+                        and " ".join(r["current_name"].split()[:2]) in (name, key)):
+                    hits[r["family"]] += 1
             if hits:
                 break
         if hits:

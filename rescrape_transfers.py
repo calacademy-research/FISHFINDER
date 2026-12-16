@@ -1,104 +1,52 @@
 #!/usr/bin/env python3
 """
-rescrape_transfers.py — Re-scrape genus-transfer species that returned empty
+rescrape_transfers.py — Re-query genus-transfer species that returned empty
 results because Eschmeyer files them under the original description genus.
 
-Strategy: query the family page and extract just the matching epithet entry.
+Strategy: query the family for the epithet and take the matching entries.
+The catalog is read through the ECoF Data API (see ecof_api.py; set ECOF_API_KEY).
 
 This script rewrites data["synonyms"] wholesale, so it re-applies the 2025
 Addenda overlay afterwards (addenda_overlay.apply_synonyms). Any future script
 that writes that key must do the same or it will silently revert the addenda.
 
 Usage:
-    uv run --with requests --with beautifulsoup4 python rescrape_transfers.py
+    uv run --with requests python rescrape_transfers.py
 """
 
 import json
 import re
 import sys
-import time
 from pathlib import Path
 
-import requests
-from bs4 import BeautifulSoup
-
 import addenda_overlay
+import ecof_api
+from scrape_eschmeyer import entry_genus, fetch_records, parse_records, status_text
 
 DATA_PATH  = Path(__file__).parent / "fishfinder" / "data" / "fish_names.json"
 CACHE_PATH = Path(__file__).parent / "eschmeyer_cache.json"
 EXTRALIMITAL_PATH = Path(__file__).parent / "extralimital_valids.json"
 
-BASE_URL = (
-    "https://researcharchive.calacademy.org"
-    "/research/ichthyology/catalog/fishcatget.asp"
-)
-HEADERS = {
-    "User-Agent": (
-        "FishNameChecker/1.0 (scientific research tool; "
-        "contact via https://github.com/zdzbinden/FISHFINDER)"
-    )
-}
-DELAY = 2.0
 
-
-def fetch_family_species(family: str, epithet: str, session: requests.Session) -> str | None:
-    """Fetch the family page and return the HTML, or None on failure."""
-    params = {"tbl": "species", "family": family, "species": epithet}
-    try:
-        r = session.get(BASE_URL, params=params, headers=HEADERS, timeout=30)
-        r.raise_for_status()
-        return r.text
-    except requests.RequestException as e:
-        print(f"  FAILED: {e}")
-        return None
-
-
-def parse_for_genus_transfer(html: str, target_genus: str, target_epithet: str) -> set[str]:
+def parse_for_genus_transfer(records: list[dict], target_genus: str, target_epithet: str) -> set[str]:
     """
-    Parse a family+epithet result page looking for entries that reference the
+    Read the records of a family+epithet query for entries that reference the
     target genus (AFS name). Collects the original genus as a synonym.
     """
-    from scrape_eschmeyer import entry_header_re
-
-    soup = BeautifulSoup(html, "html.parser")
-    text = soup.get_text(separator=" ")
-    text = re.sub(r'\s+', ' ', text)
-    text = re.sub(r'\s+,', ',', text)
-
-    # Find entry headers matching our epithet. Built by the shared helper so this
-    # copy carries the mid-word anchor and trinomial support too — an epithet like
-    # "alia" would otherwise match inside "Somalia, Raja ...".
-    ENTRY_HEADER = entry_header_re(target_epithet)
-
-    original_genera = set()
-    for m in ENTRY_HEADER.finditer(text):
-        original_genus = m.group(2)
-        if original_genus != target_genus:
-            original_genera.add(original_genus)
+    # Entries described under our epithet in another genus.
+    original_genera = {entry_genus(r) for r in records
+                       if r["epithet"] == target_epithet and entry_genus(r) != target_genus}
 
     if not original_genera:
-        # Try a simpler pattern — look for "Valid as <target_genus> <epithet>"
-        valid_as = re.findall(
-            r'Valid as ' + re.escape(target_genus) + r' ' + re.escape(target_epithet),
-            text
-        )
-        if valid_as:
-            # Find the entry header before each "Valid as" match
-            for vm in re.finditer(
-                r'Valid as ' + re.escape(target_genus) + r' ' + re.escape(target_epithet),
-                text
-            ):
-                # Look backwards for any "epithet, Genus" header. Uses the shared
-                # strict pattern: this fallback previously matched a bare
-                # "word, Capitalized" anywhere in the page, so ordinary prose could
-                # supply the "original genus".
-                before = text[:vm.start()]
-                hdr_matches = list(entry_header_re().finditer(before))
-                if hdr_matches:
-                    last_hdr = hdr_matches[-1]
-                    orig_g = last_hdr.group(2)
-                    if orig_g != target_genus:
-                        original_genera.add(orig_g)
+        # Otherwise any entry some author treated as "Valid as <target_genus> <epithet>".
+        # The query returns the family's records whose original or current epithet
+        # is ours, not the whole family as the catalog's page did: the API has no
+        # search of status histories. An entry spelled differently in both places
+        # ("nevisense, Etheostoma", once "Valid as Percina nevisensis") is not found.
+        valid_as = re.compile(
+            r'Valid as ' + re.escape(target_genus) + r' ' + re.escape(target_epithet))
+        original_genera = {entry_genus(r) for r in records
+                           if valid_as.search(status_text(r)) and entry_genus(r) != target_genus}
 
     return original_genera
 
@@ -126,7 +74,7 @@ def main():
         print("Nothing to do.")
         return
 
-    session = requests.Session()
+    client = ecof_api.Client()
     updated = 0
 
     for i, binomial in enumerate(empty, 1):
@@ -138,34 +86,24 @@ def main():
             print("no family — skip")
             continue
 
-        html = fetch_family_species(family, epithet, session)
-        if not html:
-            continue
-
-        original_genera = parse_for_genus_transfer(html, genus, epithet)
+        original_genera = parse_for_genus_transfer(
+            fetch_records(client, family=family, species=epithet), genus, epithet)
 
         if original_genera:
             # Re-query with the original genus to get full synonym data
-            for orig_genus in original_genera:
-                print(f"\n  retrying as {orig_genus} {epithet} ...", end=" ", flush=True)
-                time.sleep(DELAY)
-
-                from scrape_eschmeyer import fetch_species, parse_results
-                retry_html = fetch_species(orig_genus, epithet, session)
-                if retry_html:
-                    entry = parse_results(retry_html, genus, epithet)
-                    # Also add the original genus placement as a synonym
-                    old_binomial = f"{orig_genus} {epithet}"
-                    if old_binomial not in entry["synonyms"] and old_binomial != binomial:
-                        entry["synonyms"].append(old_binomial)
-                    cache[binomial] = entry
-                    print(f"OK ({len(entry['synonyms'])} synonyms: {entry['synonyms'][:3]})")
-                    updated += 1
-                    break
+            orig_genus = sorted(original_genera)[0]
+            print(f"\n  retrying as {orig_genus} {epithet} ...", end=" ", flush=True)
+            entry = parse_records(
+                fetch_records(client, genus=orig_genus, species=epithet), genus, epithet)
+            # Also add the original genus placement as a synonym
+            old_binomial = f"{orig_genus} {epithet}"
+            if old_binomial not in entry["synonyms"] and old_binomial != binomial:
+                entry["synonyms"].append(old_binomial)
+            cache[binomial] = entry
+            print(f"OK ({len(entry['synonyms'])} synonyms: {entry['synonyms'][:3]})")
+            updated += 1
         else:
             print("no original genus found")
-
-        time.sleep(DELAY)
 
     # Save cache
     with open(CACHE_PATH, "w", encoding="utf-8") as f:
@@ -225,4 +163,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ecof_api.ApiError as e:
+        print(f"\nERROR: {e}\nNothing written.", file=sys.stderr)
+        sys.exit(1)

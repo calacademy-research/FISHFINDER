@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """
 scrape_eschmeyer.py — Enrich fish_names.json with synonym data from
-Eschmeyer's Catalog of Fishes.
-https://researcharchive.calacademy.org/research/ichthyology/catalog/
+Eschmeyer's Catalog of Fishes, read through the ECoF Data API.
+https://collections.calacademy.org/ecof/data/
+
+The API needs a key: see ecof_api.py. Set ECOF_API_KEY before any run that
+queries the catalog. --rebuild-only and --reparse make no requests and need none.
 
 For each valid species in fish_names.json, queries the catalog and collects:
   - synonyms (older names that map to the current accepted name)
@@ -10,14 +13,18 @@ For each valid species in fish_names.json, queries the catalog and collects:
 
 Results are cached two ways, and the distinction matters:
   - eschmeyer_cache.json  — PARSED results, one entry per species
-  - eschmeyer_text/       — the normalized page TEXT the parser ran on
+  - eschmeyer_records/    — the catalog RECORDS the parser ran on
 Only the second lets a parser fix be replayed offline (--reparse). The first
 alone does not: it already contains whatever the old parser produced.
 
-Interrupted runs resume cleanly from either. A cold run over all ~5,200 species
-takes roughly 4.5-5.5 hours — 5,096 x 2 s plus 104 x 15 s of pauses is already
-~3 h 16 m of sleeping before per-request latency. With a warm cache only the new
-binomials are fetched.
+Interrupted runs resume cleanly from either. A species costs one request for
+the list of its records and one per record, because only the single-record
+endpoint returns the status history. A cold run over all ~5,200 species is
+about 17,800 requests and 25,000 records. That is more than Researcher access
+allows (5,000 requests a day, 10,000 records in 30 days); it needs Project
+access, where it takes about 2.5 hours at 120 requests a minute. When a limit
+is reached the run stops with the API's message, and the next run resumes from
+the cache. With a warm cache only the new binomials are fetched.
 
 Re-applies the 2025 Addenda overlay (addenda_overlay.apply_synonyms) after
 rebuilding the map — without it a scrape silently reverts the addenda's
@@ -29,15 +36,15 @@ applies those verdicts. After a scrape or --reparse that changes what the gate
 rejects, run verify_chain_names.py and then --rebuild-only.
 
 Usage:
-    uv run --with requests --with beautifulsoup4 python scrape_eschmeyer.py --merge
+    uv run --with requests python scrape_eschmeyer.py --merge
         --merge          keep the existing synonym map, fold in only what is
                          missing (production path: surgical diff, loses nothing)
         (no flag)        rebuild the whole map from cache (verification path;
                          must converge on the same map as --merge)
-        --rebuild-only   rebuild without scraping
-        --reparse        re-run the parser over eschmeyer_text/ with no network,
-                         then rebuild. Use after any parser change.
-        --dry-run        scrape and rebuild, but do NOT write fish_names.json;
+        --rebuild-only   rebuild without querying
+        --reparse        re-run the parser over eschmeyer_records/ with no
+                         network, then rebuild. Use after any parser change.
+        --dry-run        query and rebuild, but do NOT write fish_names.json;
                          dump the proposed map to synonyms_dryrun.json instead.
         --accessed=DATE  record YYYY-MM-DD as the date the catalog was queried
                          (metadata.synonym_accessed, shown in the site citation).
@@ -48,17 +55,15 @@ import gzip
 import json
 import re
 import sys
-import time
 from pathlib import Path
 
 import addenda_overlay
 
 try:
-    import requests
-    from bs4 import BeautifulSoup
+    import ecof_api
 except ImportError:
     print("ERROR: missing dependencies.")
-    print("Run: uv run --with requests --with beautifulsoup4 python scrape_eschmeyer.py")
+    print("Run: uv run --with requests python scrape_eschmeyer.py")
     sys.exit(1)
 
 DATA_PATH  = Path(__file__).parent / "fishfinder" / "data" / "fish_names.json"
@@ -69,137 +74,94 @@ EXTRALIMITAL_PATH = Path(__file__).parent / "extralimital_valids.json"
 CHAIN_VERDICTS_PATH = Path(__file__).parent / "chain_verdicts.json"
 # Verdicts that put a name back in the map. "remove" and "review" add nothing.
 CHAIN_VERDICTS_APPLIED = {"restore", "retarget", "prior_edition"}
-# Normalized page text, one gzipped JSON file per species. eschmeyer_cache.json
-# holds only PARSED results, so a parser bug used to cost a full ~5 h re-fetch to
-# correct. With this, a parser change replays offline via --reparse.
-TEXT_CACHE_DIR = Path(__file__).parent / "eschmeyer_text"
+# The catalog records behind each species' cache entry, one gzipped JSON file per
+# species. eschmeyer_cache.json holds only PARSED results, so without these a
+# parser bug costs a full re-fetch to correct. With them, a parser change replays
+# offline via --reparse.
+RECORD_CACHE_DIR = Path(__file__).parent / "eschmeyer_records"
 
-BASE_URL = (
-    "https://researcharchive.calacademy.org"
-    "/research/ichthyology/catalog/fishcatget.asp"
-)
-DELAY        = 2.0   # seconds between requests
-PAUSE_EVERY  = 50    # take a longer break every N requests
-PAUSE_SECS   = 15    # length of the longer break
-MAX_RETRIES  = 3     # retries on connection failure
-RETRY_BACKOFF = 10   # seconds for first retry; doubles each attempt
-HEADERS = {
-    "User-Agent": (
-        "FishNameChecker/1.0 (scientific research tool; "
-        "contact via https://github.com/zdzbinden/FISHFINDER)"
-    )
-}
+SAVE_EVERY = 50      # write eschmeyer_cache.json every N species
 
-# Eschmeyer entry header: "epithet, Genus" with lookahead for "Author [Year]"
-# Used in both parse_results() and _find_original_genus() to locate entry boundaries.
-#
-# The leading (?<![A-Za-z-]) is load-bearing. Without it the scan can start in the
-# MIDDLE of a capitalized word and read its tail as an epithet, because type-locality
-# prose satisfies the whole pattern including the "Word [" lookahead:
-#   "Unalaska Island, Bering Sea [North Pacific]"  ->  ('sland', 'Bering')
-#   "...Cove, Isabela Island [Albemarle]"          ->  ('ove',   'Isabela')
-# That shipped 36 junk synonyms before it was caught. A bare \b is NOT sufficient —
-# it still admits hyphenated place names ("Ponta-delgada, Santa Maria [...]").
-#
-# Group 3 is the optional middle token of a TRINOMIAL header:
-#   "hawaiensis, Argyropelecus lynchus Schultz [L. P.] 1961"
-# Subspecies entries were previously invisible, so their status lines were attributed
-# to whatever entry preceded them. Callers use groups 1 and 2 only, which keeps the
-# emitted name "Genus epithet" (Argyropelecus hawaiensis); group 3 exists so the
-# header is SEEN, which is what stops the mis-attribution.
-def entry_header_re(epithet: str | None = None) -> re.Pattern:
-    """
-    Compile an entry-header pattern. Pass `epithet` to pin it to one epithet
-    (rescrape_transfers.py does this); omit it to match any header.
+# What is kept of each record: the fields the parsers read (family is for
+# verify_classification.py), and the author and year so a stored file can be
+# read by a person.
+RECORD_FIELDS = ("id", "epithet", "described_in", "rank", "author", "year",
+                 "status", "current_name", "family", "status_history")
 
-    Shared so the two scrapers cannot drift apart — they previously carried
-    separate copies and only one of them got fixed.
-    """
-    first = re.escape(epithet) if epithet else r'[a-z][a-z-]+'
-    # Author token in the lookahead is [A-Z][^\s\[]* , not [A-Z][a-z]+ : catalog
-    # authors are routinely non-ASCII (Lütken, Günther, Lacepède), and the pages
-    # additionally arrive with encoding damage ("G?nther"). Requiring ASCII there
-    # left 324 pages with NO matchable header at all, so their synonyms were only
-    # ever harvested by accident, via a spurious header. Tolerating the author
-    # rescues 250 of them. The anchor above is what rejects prose, not this token.
-    return re.compile(
-        r'(?<![A-Za-z-])(' + first + r'),\s+([A-Z][a-z]+)(?:\s+([a-z][a-z-]+))?'
-        r'(?=(?:\s+\([A-Z][a-z]+\))?\s+[A-Z][^\s\[]*\s+\[)'
-    )
-
-
-ENTRY_HEADER_RE = entry_header_re()
+# A record's `status`, in the words the catalog's species page prints after
+# "Current status:". Records with any other status have no such line.
+STATUS_PHRASES = {"Valid": "Valid as", "Synonym": "Synonym of", "Uncertain": "Uncertain as"}
 
 
 # ── Fetch ─────────────────────────────────────────────────────────────────────
 
-def fetch_species(genus: str, species: str, session: requests.Session) -> str | None:
-    """Return raw HTML for the catalog page, or None after retries are exhausted."""
-    return fetch_params({"tbl": "species", "genus": genus, "species": species}, session)
+def fetch_records(client: ecof_api.Client, **query) -> list[dict]:
+    """
+    The catalog's records for one species query, each with its status history.
 
-
-def fetch_params(params: dict, session: requests.Session) -> str | None:
-    """Any catalog query (e.g. a whole family), with fetch_species's retries."""
-    label = " ".join(str(v) for k, v in params.items() if k != "tbl")
-    wait = RETRY_BACKOFF
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            r = session.get(BASE_URL, params=params, headers=HEADERS, timeout=20)
-            r.raise_for_status()
-            return r.text
-        except requests.RequestException as e:
-            if attempt < MAX_RETRIES:
-                print(f"\n  retry {attempt}/{MAX_RETRIES} in {wait}s ({e})", flush=True)
-                time.sleep(wait)
-                wait *= 2
-                # Reset connection pool (requests reconnects lazily)
-                session.close()
-            else:
-                print(f"WARNING: gave up on {label}: {e}")
-                return None
+    genus + species returns what the catalog's own species search shows for that
+    name: the records described under it and the records it is the current name
+    of. family + species returns the family's records with that epithet.
+    """
+    return [{k: record[k] for k in RECORD_FIELDS}
+            for record in (client.species_record(r["id"]) for r in client.species(**query))]
 
 
 # ── Parse ─────────────────────────────────────────────────────────────────────
 
-def _text_path(binomial: str) -> Path:
-    return TEXT_CACHE_DIR / (binomial.replace(" ", "_") + ".json.gz")
+def _records_path(binomial: str) -> Path:
+    return RECORD_CACHE_DIR / (binomial.replace(" ", "_") + ".json.gz")
 
 
-def save_text(binomial: str, genus: str, epithet: str, text: str,
-              retry_genus: str | None = None) -> None:
+def save_records(binomial: str, genus: str, epithet: str, records: list[dict],
+                 retry_genus: str | None = None) -> None:
     """
-    Persist the normalized page text that produced this species' cache entry.
+    Persist the records that produced this species' cache entry.
 
     `retry_genus` records the genus-transfer fallback, so --reparse can reproduce
-    the extra synonym the scrape loop appends outside parse_text().
+    the extra synonym query_species() appends outside parse_records().
     """
-    TEXT_CACHE_DIR.mkdir(exist_ok=True)
+    RECORD_CACHE_DIR.mkdir(exist_ok=True)
     payload = {"binomial": binomial, "genus": genus, "epithet": epithet,
-               "retry_genus": retry_genus, "text": text}
-    with gzip.open(_text_path(binomial), "wt", encoding="utf-8") as f:
+               "retry_genus": retry_genus, "records": records}
+    with gzip.open(_records_path(binomial), "wt", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False)
 
 
-def load_text(binomial: str) -> dict | None:
+def load_records(binomial: str) -> dict | None:
     """Return the stored payload for one species, or None if not cached."""
-    p = _text_path(binomial)
+    p = _records_path(binomial)
     if not p.exists():
         return None
     with gzip.open(p, "rt", encoding="utf-8") as f:
         return json.load(f)
 
 
-def normalize_html(html: str) -> str:
+def entry_genus(record: dict) -> str:
     """
-    Flatten a catalog page to the single-line string every parser rule works on.
+    The genus a record was described in. `described_in` also carries a subgenus
+    ("Raja (Beringraja)") or, for a subspecies or variety, the parent species
+    ("Argyropelecus lynchus"); the genus is the first word of all three.
+    """
+    return record["described_in"].split()[0]
 
-    This is the only thing parse_text() needs, so it is what the text cache
-    stores — not the HTML.
+
+def status_text(record: dict) -> str:
     """
-    soup = BeautifulSoup(html, "html.parser")
-    text = soup.get_text(separator=" ")
-    text = re.sub(r'\s+', ' ', text)       # collapse all whitespace to single spaces
-    text = re.sub(r'\s+,', ',', text)      # fix "word , word" from tag-boundary spaces
+    One record's status lines as a single string, in the catalog's wording:
+
+        ▌Synonym of Ictalurus melas (Rafinesque 1820) -- (La Rivers 1994:494
+        [ref. 23389]). ▌Synonym of Ameiurus nebulosus (Lesueur 1819) -- (Ferraris
+        2007:205 [ref. 29155]). Current status: Synonym of Ameiurus nebulosus
+
+    Each ▌ bullet of status_history is one author's placement. The API marks
+    italics with asterisks, which are dropped. The closing line is built from
+    the record's `status` and `current_name` fields.
+    """
+    text = (record["status_history"] or "").replace("*", "")
+    phrase = STATUS_PHRASES.get(record["status"])
+    if phrase and record["current_name"]:
+        text += f" Current status: {phrase} {record['current_name']}"
     return text
 
 
@@ -214,14 +176,9 @@ def _edit_distance(a: str, b: str) -> int:
     return prev[-1]
 
 
-def parse_results(html: str, target_genus: str, target_species: str) -> dict:
-    """Parse a catalog result page for one genus+species query."""
-    return parse_text(normalize_html(html), target_genus, target_species)
-
-
-def parse_text(text: str, target_genus: str, target_species: str) -> dict:
+def parse_records(records: list[dict], target_genus: str, target_species: str) -> dict:
     """
-    Parse normalized page text for one genus+species query.
+    Parse the catalog records for one genus+species query.
 
     Returns a dict:
         valid          – True if Eschmeyer considers this the accepted name
@@ -231,7 +188,7 @@ def parse_text(text: str, target_genus: str, target_species: str) -> dict:
                          verify_chain_names.py checks each one in the catalog
     """
     # `from_trinomial` lists the subset of `synonyms` that came from a SUBSPECIES
-    # header, where "Genus species subspecies" is flattened to "Genus subspecies".
+    # record, where "Genus species subspecies" is flattened to "Genus subspecies".
     # That flattening can manufacture a binomial belonging to a different fish:
     # "auratus, Cyprinus tinca" (a variety of tench) flattens to "Cyprinus auratus",
     # which is Linnaeus's goldfish. The map build uses this to let a real binomial
@@ -243,6 +200,17 @@ def parse_text(text: str, target_genus: str, target_species: str) -> dict:
     # epithets: a bare [a-z]+ truncates "x-punctatus" to "x", which produced
     # phantom names like "Hybopsis x" and "Astroscopus y".
     EPITHET = r'[a-z]+(?:-[a-z]+)*'
+
+    # One (epithet, genus, rank, status lines) per record, and the status lines
+    # of the whole query for the rules that read across entries.
+    #
+    # A record of rank "variety" (a variety or form, "Salmo lacustris var.
+    # rhenana") contributes no name of its own: flattened to "Salmo rhenana" it
+    # is a binomial nobody published. Its status lines are still read for the
+    # historical chain. That is what parsing the catalog's pages did, where a
+    # "var." header was never recognized.
+    entries = [(r["epithet"], entry_genus(r), r["rank"], status_text(r)) for r in records]
+    text = " ".join(e[3] for e in entries)
 
     # "Current status: Valid as Genus species"
     m = re.search(r'Current status[:\s]+Valid as\s+([A-Z][a-z]+\s+' + EPITHET + r')', text)
@@ -260,37 +228,28 @@ def parse_text(text: str, target_genus: str, target_species: str) -> dict:
     # Each entry block starts with "genus, species Author Year" then has a status line.
     target_binomial = f"{target_genus} {target_species}"
 
-    # Find synonyms by searching for each status-string occurrence and looking
-    # backwards to the nearest preceding "epithet, Genus" entry header.
-    #
-    # This is more robust than block-splitting because Eschmeyer's HTML often
-    # renders multiple entries without blank lines between them, which causes
-    # re.split(r'\n{2,}') to lump everything into one block and re.match to
-    # only see the first entry.
-    #
-    # Eschmeyer entry header format: "epithet, OriginalGenus Author Year"
-    # (lowercase epithet first, then title-case genus — reversed from normal)
+    # Find synonyms by searching each record's status lines for the status
+    # string. The name a record contributes is "OriginalGenus epithet", from its
+    # own fields.
 
     SYNONYM_OF_RE = re.compile(r'Synonym of ([A-Z][a-z]+ ' + EPITHET + r')')
 
-    def last_header_before(pos):
-        """Return (epithet, genus) of the entry header nearest before `pos`."""
-        best = None
-        for m in ENTRY_HEADER_RE.finditer(text[:pos]):
-            best = m   # keep advancing; last match is the one we want
-        return best
+    def status_matches(phrase):
+        """Each '<phrase> <target>' in a record's status lines, with the record's
+        epithet, genus, rank and status lines."""
+        for epithet, genus, rank, entry in entries:
+            for m in re.finditer(phrase + ' ' + re.escape(target_binomial), entry):
+                yield epithet, genus, rank, entry, m
 
     # What this page itself says belongs to the target, used to gate the
     # historical chain below: the epithet of each entry whose status reads
     # "Synonym of" or "Valid as" the target, and every name some author used as
-    # valid for one of those entries. Group 3 (a trinomial's parent species) is
+    # valid for one of those entries. A trinomial's parent species is
     # deliberately left out; the page says nothing about where the parent belongs.
-    page_epithets = set()
-    for status_m in re.finditer(
-            r'(?:Synonym of|Valid as) ' + re.escape(target_binomial), text):
-        hdr = last_header_before(status_m.start())
-        if hdr:
-            page_epithets.add(hdr.group(1))
+    page_epithets = {
+        epithet for epithet, _, rank, entry in entries
+        if rank != "variety"
+        and re.search(r'(?:Synonym of|Valid as) ' + re.escape(target_binomial), entry)}
     page_valid_as = set(re.findall(r'Valid as ([A-Z][a-z]+ ' + EPITHET + r')', text))
 
     def names_target(binomial):
@@ -302,14 +261,12 @@ def parse_text(text: str, target_genus: str, target_species: str) -> dict:
                 or any(_edit_distance(epithet, e) <= 1 for e in page_epithets))
 
     # 1. Strict synonyms: "Synonym of <target>"
-    for status_m in re.finditer(r'Synonym of ' + re.escape(target_binomial), text):
-        hdr = last_header_before(status_m.start())
-        if not hdr:
-            continue
-        old_binomial = f"{hdr.group(2)} {hdr.group(1)}"
-        if old_binomial != target_binomial and old_binomial not in result["synonyms"]:
+    for epithet, genus, rank, entry, status_m in status_matches('Synonym of'):
+        old_binomial = f"{genus} {epithet}"
+        if rank != "variety" and old_binomial != target_binomial \
+                and old_binomial not in result["synonyms"]:
             result["synonyms"].append(old_binomial)
-            if hdr.group(3):
+            if rank == "subspecies":
                 result["from_trinomial"].append(old_binomial)
 
         # Also capture historical names cited within this same entry's text span.
@@ -332,7 +289,7 @@ def parse_text(text: str, target_genus: str, target_species: str) -> dict:
         # Fishes edition applied to this fish (Antennarius striatus, 7th ed., for
         # what is now A. scaber). Rejected names are kept in chain_rejected, and
         # verify_chain_names.py looks each one up in the catalog.
-        entry_text = text[hdr.start():status_m.end()]
+        entry_text = entry[:status_m.end()]
         for other_m in SYNONYM_OF_RE.finditer(entry_text):
             other_binomial = other_m.group(1)
             if other_binomial == target_binomial or other_binomial in result["synonyms"]:
@@ -344,23 +301,19 @@ def parse_text(text: str, target_genus: str, target_species: str) -> dict:
 
     # 2. Reclassifications: "Valid as <target>" where genus differs
     #    e.g. querying Nothonotus juliae → entry "juliae, Etheostoma ... Valid as Nothonotus juliae"
-    for status_m in re.finditer(r'Valid as ' + re.escape(target_binomial), text):
-        hdr = last_header_before(status_m.start())
-        if not hdr:
-            continue
-        old_genus    = hdr.group(2)
-        old_binomial = f"{old_genus} {hdr.group(1)}"
-        if old_genus != target_genus and old_binomial != target_binomial \
+    for epithet, old_genus, rank, entry, status_m in status_matches('Valid as'):
+        old_binomial = f"{old_genus} {epithet}"
+        if rank != "variety" and old_genus != target_genus and old_binomial != target_binomial \
                 and old_binomial not in result["synonyms"]:
             result["synonyms"].append(old_binomial)
-            if hdr.group(3):
+            if rank == "subspecies":
                 result["from_trinomial"].append(old_binomial)
 
         # Also capture other genus placements cited within this entry's text span.
         # e.g. querying Rhizoprionodon terraenovae → entry "terraenovae, Squalus"
         # contains both "Valid as Scoliodon terraenovae" and "Valid as Rhizoprionodon
         # terraenovae" — the Scoliodon placement is also an old synonym.
-        entry_text = text[hdr.start():status_m.end()]
+        entry_text = entry[:status_m.end()]
         valid_as_re = re.compile(
             r'Valid as ([A-Z][a-z]+) ' + re.escape(target_species)
         )
@@ -381,43 +334,51 @@ def parse_text(text: str, target_genus: str, target_species: str) -> dict:
 # ── Genus-transfer fallback ───────────────────────────────────────────────────
 
 def _find_original_genus(
-    family: str, epithet: str, afs_genus: str, session: requests.Session
+    family: str, epithet: str, afs_genus: str, client: ecof_api.Client
 ) -> str | None:
     """
-    When a species query returns empty (genus transfer), query by family+epithet
+    When a species query returns nothing (genus transfer), query by family+epithet
     and look for "Valid as <afs_genus> <epithet>" to find the original genus.
     Returns the original genus name, or None if not found.
     """
     if not family:
         return None
-    params = {"tbl": "species", "family": family, "species": epithet}
-    try:
-        r = session.get(BASE_URL, params=params, headers=HEADERS, timeout=30)
-        r.raise_for_status()
-    except requests.RequestException:
-        return None
-
-    soup = BeautifulSoup(r.text, "html.parser")
-    text = soup.get_text(separator=" ")
-    text = re.sub(r'\s+', ' ', text)
-    text = re.sub(r'\s+,', ',', text)
-
-    # Look for "Valid as <afs_genus> <epithet>" and find the entry header before it
     target_pattern = re.compile(
         r'Valid as ' + re.escape(afs_genus) + r' ' + re.escape(epithet)
     )
-
-    for vm in target_pattern.finditer(text):
-        # Find nearest entry header before this "Valid as" match
-        best = None
-        for hm in ENTRY_HEADER_RE.finditer(text[:vm.start()]):
-            best = hm
-        if best and best.group(1).lower() == epithet.lower():
-            orig_genus = best.group(2)
-            if orig_genus != afs_genus:
-                return orig_genus
+    for record in fetch_records(client, family=family, species=epithet):
+        orig_genus = entry_genus(record)
+        if (record["epithet"].lower() == epithet.lower() and orig_genus != afs_genus
+                and target_pattern.search(status_text(record))):
+            return orig_genus
 
     return None
+
+
+def query_species(client: ecof_api.Client, genus: str, epithet: str,
+                  author: str, family: str) -> tuple[dict, list[dict], str | None]:
+    """
+    Query the catalog for one List species. Returns its parsed entry, the records
+    it was parsed from, and the genus the transfer fallback retried under (or None).
+    """
+    records = fetch_records(client, genus=genus, species=epithet)
+    entry = parse_records(records, genus, epithet)
+    retry_genus = None
+
+    # If no results and species was a genus transfer (parenthesized author),
+    # try querying by family + epithet to find the original genus, then retry.
+    if not entry["synonyms"] and not entry["current_name"] and author.startswith("("):
+        orig_genus = _find_original_genus(family, epithet, genus, client)
+        if orig_genus:
+            print(f"(retry as {orig_genus}) ", end="", flush=True)
+            records = fetch_records(client, genus=orig_genus, species=epithet)
+            entry = parse_records(records, genus, epithet)
+            retry_genus = orig_genus
+            old_binomial = f"{orig_genus} {epithet}"
+            if old_binomial not in entry["synonyms"] and old_binomial != f"{genus} {epithet}":
+                entry["synonyms"].append(old_binomial)
+
+    return entry, records, retry_genus
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -471,7 +432,7 @@ def main():
     # cannot drop a synonym it never touched. The full rebuild stays available
     # as the verification path — the two must converge.
     merge = "--merge" in sys.argv
-    # --reparse: rebuild the parsed cache from stored page text, no network.
+    # --reparse: rebuild the parsed cache from stored records, no network.
     reparse = "--reparse" in sys.argv
     # --dry-run: do everything except overwrite fish_names.json; dump the proposed
     # synonym map so it can be diffed first.
@@ -489,92 +450,72 @@ def main():
     else:
         cache = {}
 
-    # --reparse re-runs the parser over the stored page text with no network, then
+    # --reparse re-runs the parser over the stored records with no network, then
     # rebuilds. This is the path for a parser fix: it replays in seconds instead of
-    # a ~5 h re-fetch. Requires a text cache built by an earlier scrape.
+    # a full re-fetch. Requires a record cache built by an earlier run.
     if reparse:
-        if not TEXT_CACHE_DIR.exists():
-            print(f"ERROR: --reparse needs {TEXT_CACHE_DIR.name}/, which does not exist.")
-            print("It is populated by a normal scrape. Nothing to replay.")
+        if not RECORD_CACHE_DIR.exists():
+            print(f"ERROR: --reparse needs {RECORD_CACHE_DIR.name}/, which does not exist.")
+            print("It is populated by a normal run. Nothing to replay.")
             sys.exit(1)
         n_reparsed = n_missing = 0
         for binomial in scrape_list:
-            payload = load_text(binomial)
+            payload = load_records(binomial)
             if payload is None:
                 n_missing += 1
                 continue
-            entry = parse_text(payload["text"], payload["genus"], payload["epithet"])
+            entry = parse_records(payload["records"], payload["genus"], payload["epithet"])
             if payload.get("retry_genus"):
                 old_binomial = f"{payload['retry_genus']} {payload['epithet']}"
                 if old_binomial not in entry["synonyms"] and old_binomial != binomial:
                     entry["synonyms"].append(old_binomial)
             cache[binomial] = entry
             n_reparsed += 1
-        print(f"--reparse: re-parsed {n_reparsed} species from stored text"
-              + (f"; {n_missing} had no stored text (left as-is)" if n_missing else ""))
+        print(f"--reparse: re-parsed {n_reparsed} species from stored records"
+              + (f"; {n_missing} had no stored records (left as-is)" if n_missing else ""))
         _save_cache(cache)
 
     remaining = [s for s in scrape_list if s not in cache]
     if rebuild_only or reparse:
-        print("skipping scrape; rebuilding synonym map from cache")
+        print("skipping queries; rebuilding synonym map from cache")
         remaining = []
-    print(f"{len(remaining)} species left to query  (~{len(remaining)//60} min at 1 req/s)\n")
+    print(f"{len(remaining)} species left to query\n")
 
-    session = requests.Session()
+    # Any API error (no key, a limit reached, the service down) ends the run. The
+    # cache is saved first, so the next run resumes where this one stopped.
+    try:
+        client = ecof_api.Client() if remaining else None
+        for i, binomial in enumerate(remaining, 1):
+            genus, epithet = binomial.split(" ", 1)
+            print(f"[{i}/{len(remaining)}] {binomial} ...", end=" ", flush=True)
 
-    for i, binomial in enumerate(remaining, 1):
-        genus, epithet = binomial.split(" ", 1)
-        print(f"[{i}/{len(remaining)}] {binomial} ...", end=" ", flush=True)
-
-        html = fetch_species(genus, epithet, session)
-        if html is not None:
-            text = normalize_html(html)
-            entry = parse_text(text, genus, epithet)
-            used_retry_genus = None
-
-            # If no results and species was a genus transfer (parenthesized author),
-            # try querying by family + epithet to find the original genus, then retry.
             # For a pre-addenda name there is no valid_names record of its own, so
             # fall back to its post-addenda counterpart's author/family — otherwise
-            # the fallback never fires and the species keeps zero synonyms.
+            # the genus-transfer fallback never fires and the species keeps zero
+            # synonyms.
             meta = data["valid_names"].get(binomial)
             if meta is None:
                 meta = data["valid_names"].get(post_addenda.get(binomial, ""), {})
-            if (not entry["synonyms"] and not entry["current_name"]
-                    and meta.get("author", "").startswith("(")):
-                orig_genus = _find_original_genus(
-                    meta.get("family", ""),
-                    epithet, genus, session
-                )
-                if orig_genus:
-                    print(f"(retry as {orig_genus}) ", end="", flush=True)
-                    time.sleep(DELAY)
-                    retry_html = fetch_species(orig_genus, epithet, session)
-                    if retry_html:
-                        text = normalize_html(retry_html)
-                        entry = parse_text(text, genus, epithet)
-                        used_retry_genus = orig_genus
-                        old_binomial = f"{orig_genus} {epithet}"
-                        if old_binomial not in entry["synonyms"] and old_binomial != binomial:
-                            entry["synonyms"].append(old_binomial)
+            entry, records, used_retry_genus = query_species(
+                client, genus, epithet, meta.get("author", ""), meta.get("family", ""))
 
-            # Store the text that produced this entry, so --reparse is faithful.
-            save_text(binomial, genus, epithet, text, used_retry_genus)
+            # Store the records that produced this entry, so --reparse is faithful.
+            save_records(binomial, genus, epithet, records, used_retry_genus)
             cache[binomial] = entry
             status = "valid" if entry["valid"] else f"→ {entry['current_name'] or '?'}"
             print(f"{status}  ({len(entry['synonyms'])} synonyms)")
-        else:
-            cache[binomial] = {"valid": None, "current_name": "", "synonyms": []}
-            print("FAILED")
 
-        # Periodic save + longer pause to avoid rate-limiting
-        if i % PAUSE_EVERY == 0:
-            _save_cache(cache)
-            print(f"  [cache saved — {len(cache)} entries total; pausing {PAUSE_SECS}s ...]")
-            time.sleep(PAUSE_SECS)
-        else:
-            time.sleep(DELAY)
+            if i % SAVE_EVERY == 0:
+                _save_cache(cache)
+                print(f"  [cache saved — {len(cache)} entries total]")
+    except ecof_api.ApiError as e:
+        _save_cache(cache)
+        print(f"\nERROR: {e}", file=sys.stderr)
+        print(f"{len(cache)} species are cached; run again to resume.", file=sys.stderr)
+        sys.exit(1)
 
+    if client:
+        print(f"\n{client.requests} API requests, {client.records} records received.")
     _save_cache(cache)
     print(f"\nAll queries done. Building synonym map ...")
 

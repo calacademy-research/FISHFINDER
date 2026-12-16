@@ -6,7 +6,7 @@ in valid_names when the scraper builds its work list:
 
     uv run --with pymupdf python parse_pdf.py
     python apply_addenda.py
-    uv run --with requests --with beautifulsoup4 python scrape_eschmeyer.py --merge
+    uv run --with requests python scrape_eschmeyer.py --merge
 
 Idempotent — re-running is a no-op. fish_names.json is a generated artifact, so
 this writes it via a script rather than by hand.

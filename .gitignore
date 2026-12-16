@@ -3,7 +3,7 @@ names_of_fishes/
 
 # Eschmeyer scraper caches and dry-run output (large, local only)
 eschmeyer_cache.json
-eschmeyer_text/
+eschmeyer_records/
 synonyms_dryrun.json
 
 # Dev-only scripts

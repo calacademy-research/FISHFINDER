@@ -8,14 +8,15 @@ target) or a spurious mapping of a DISTINCT valid species (the extralimital
 false-synonym bug Reviewer 1 identified).
 
 Method (per flagged old_name -> target):
-  1. Query Eschmeyer's Catalog for old_name and read the species-level
-     "Current status:" line(s).
+  1. Look old_name up in Eschmeyer's Catalog and read the current status of
+     its record(s). All names go in one name-check request to the ECoF Data API
+     (see ecof_api.py; set ECOF_API_KEY).
        - "Valid as <target>" or "Synonym of <target>"          -> KEEP
        - "Valid as <old_name>" (valid as itself)               -> REMOVE
        - "Valid as/Synonym of <third species>" (!= target)     -> REVIEW
   2. If old_name does not resolve under its (old) genus (Eschmeyer files names
      under the ORIGINAL genus, so later combinations like Stizostedion vitreum
-     return an empty page), fall back to eschmeyer_cache.json: if old_name is a
+     match nothing), fall back to eschmeyer_cache.json: if old_name is a
      synonym of target there, the original scrape legitimately linked them -> KEEP.
        - otherwise -> REVIEW.
 
@@ -24,29 +25,22 @@ the corrected safety filter in scrape_eschmeyer.py / rescrape_transfers.py.
 REVIEW names are surfaced for manual (taxonomist) confirmation.
 
 Usage:
-  uv run --with requests --with beautifulsoup4 python verify_extralimital.py [--names "Genus sp,Genus sp"]
+  uv run --with requests python verify_extralimital.py [--names "Genus sp,Genus sp"]
 """
 import json
-import re
 import sys
-import time
 import glob
 from pathlib import Path
 
 HERE = Path(__file__).parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT))
-import requests  # noqa: E402
-from bs4 import BeautifulSoup  # noqa: E402
-import scrape_eschmeyer as esch  # noqa: E402
+import ecof_api  # noqa: E402
 
 CACHE_RESULTS = HERE / "cache" / "results"
 ESCH_CACHE = ROOT / "eschmeyer_cache.json"
 DIAG_OUT = HERE / "cache" / "extralimital_check.json"
 REMOVE_OUT = ROOT / "extralimital_valids.json"
-
-STATUS_RE = re.compile(
-    r'Current status:\s*(Valid as|Synonym of|Uncertain as)\s+([A-Z][a-z]+ [a-z]+)')
 
 
 def flagged_outdated():
@@ -63,19 +57,20 @@ def norm(s):
     return " ".join((s or "").split()).strip()
 
 
-def page_statuses(html):
-    text = re.sub(r'\s+', ' ', BeautifulSoup(html, "html.parser").get_text(separator=" "))
-    text = re.sub(r'\s+,', ',', text)
-    valid_as, synonym_of, uncertain = [], [], []
-    for kind, binom in STATUS_RE.findall(text):
-        b = norm(binom)
-        if kind == "Valid as":
-            valid_as.append(b)
-        elif kind == "Synonym of":
-            synonym_of.append(b)
-        else:
-            uncertain.append(b)
-    return valid_as, synonym_of, uncertain, len(text)
+def name_statuses(client, names):
+    """
+    {name: (valid_as, synonym_of, uncertain_as)} — the current binomials of each
+    name's catalog records, by status. A name the catalog does not have under
+    that genus gets three empty lists.
+    """
+    out = {}
+    for name, records in client.match_names(names).items():
+        by_status = {"Valid": [], "Synonym": [], "Uncertain": []}
+        for r in records:
+            if r["status"] in by_status and r["current_name"]:
+                by_status[r["status"]].append(" ".join(r["current_name"].split()[:2]))
+        out[name] = (by_status["Valid"], by_status["Synonym"], by_status["Uncertain"])
+    return out
 
 
 def classify(old_name, target, valid_as, synonym_of, uncertain, cache):
@@ -110,27 +105,17 @@ def main():
     print(f"Verifying {len(mapping)} flagged outdated names against Eschmeyer "
           f"(cache: {len(cache)} entries)...\n")
 
-    session = requests.Session()
+    statuses = name_statuses(ecof_api.Client(), list(mapping)) if mapping else {}
     diag = {}
     for i, (old_name, target) in enumerate(mapping.items(), 1):
-        genus, _, species = old_name.partition(" ")
-        html = esch.fetch_species(genus, species, session)
-        if html is None:
-            va = so = un = []
-            plen = 0
-            verdict, note = "REVIEW", "fetch failed"
-        else:
-            va, so, un, plen = page_statuses(html)
-            verdict, note = classify(old_name, target, va, so, un, cache)
+        va, so, un = statuses[old_name]
+        verdict, note = classify(old_name, target, va, so, un, cache)
         diag[old_name] = {
             "target": target, "verdict": verdict, "note": note,
-            "valid_as": va, "synonym_of": so, "uncertain_as": un, "page_len": plen,
+            "valid_as": va, "synonym_of": so, "uncertain_as": un,
         }
         vshow = (va + so) or (["(none)"])
         print(f"[{i:2d}/{len(mapping)}] {verdict:6s}  {old_name:28s} -> {target:26s} | Eschmeyer: {', '.join(vshow)[:45]}")
-        time.sleep(esch.DELAY)
-        if i % esch.PAUSE_EVERY == 0:
-            time.sleep(esch.PAUSE_SECS)
 
     DIAG_OUT.parent.mkdir(parents=True, exist_ok=True)
     json.dump(diag, open(DIAG_OUT, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
@@ -156,4 +141,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ecof_api.ApiError as e:
+        print(f"\nERROR: {e}\nNothing written.", file=sys.stderr)
+        sys.exit(1)

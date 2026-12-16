@@ -13,10 +13,10 @@ that an earlier Names of Fishes edition applied to this fish although the name
 belongs to a species elsewhere. Antennarius striatus (6th and 7th eds.) is now
 A. scaber in the Atlantic. Telling the two apart needs the name's own page.
 
-For each rejected name that nothing else in the map claims, this fetches the
-name's page (genus + species). If the name has no entry there, it fetches the
-whole family of the target the chain proposed. Then it reads the name's own
-entry:
+For each rejected name that nothing else in the map claims, this queries the
+catalog for the name (genus + species). If the name has no entry there, it
+queries the family of the target the chain proposed for records with the
+name's epithet. Then it reads the name's own entry:
 
   restore        its current status resolves to the target the chain proposed
   retarget       it resolves to a different Names of Fishes species
@@ -32,15 +32,17 @@ Writes chain_verdicts.json (committed). An entry with "reviewed" set records a
 decision made by a person and is never overwritten. scrape_eschmeyer.py applies
 restore, retarget and prior_edition when it builds the map.
 
-Fetched page text goes to eschmeyer_text/verify/ (gitignored), so --offline
-replays a parser change without the network, as --reparse does for the scrape.
+The catalog is read through the ECoF Data API (see ecof_api.py; set
+ECOF_API_KEY). Each name costs one request plus one per record returned. The
+records go to eschmeyer_records/verify/ (gitignored), so --offline replays a
+parser change without the network, as --reparse does for the scrape.
 
 Usage:
-  uv run --with requests --with beautifulsoup4 python verify_chain_names.py
-      --offline   no network; use stored pages only
+  uv run --with requests python verify_chain_names.py
+      --offline   no network; use stored records only
       --dry-run   print the verdicts, do not write chain_verdicts.json
 then:
-  uv run --with requests --with beautifulsoup4 python scrape_eschmeyer.py --rebuild-only
+  uv run --with requests python scrape_eschmeyer.py --rebuild-only
 """
 
 import datetime
@@ -48,15 +50,13 @@ import gzip
 import json
 import re
 import sys
-import time
 from pathlib import Path
 
-import requests
-
 import addenda_overlay
+import ecof_api
 import scrape_eschmeyer as esch
 
-VERIFY_DIR = esch.TEXT_CACHE_DIR / "verify"
+VERIFY_DIR = esch.RECORD_CACHE_DIR / "verify"
 
 # Catalog reference ids of the Names of Fishes lists. The catalog cites the 6th
 # and 7th editions thousands of times. It cites the 5th (Robins et al. 1991) six
@@ -81,9 +81,9 @@ def load_page(key: str) -> dict | None:
         return json.load(f)
 
 
-def save_page(key: str, params: dict, text: str, fetched: str) -> dict:
+def save_page(key: str, params: dict, records: list[dict], fetched: str) -> dict:
     VERIFY_DIR.mkdir(parents=True, exist_ok=True)
-    page = {"params": params, "fetched": fetched, "text": text}
+    page = {"params": params, "fetched": fetched, "records": records}
     with gzip.open(_page_path(key), "wt", encoding="utf-8") as f:
         json.dump(page, f, ensure_ascii=False)
     return page
@@ -91,47 +91,42 @@ def save_page(key: str, params: dict, text: str, fetched: str) -> dict:
 
 # ── Parse ─────────────────────────────────────────────────────────────────────
 
-def entries(text: str):
-    """Yield (header match, entry text) for every entry on a page."""
-    hs = list(esch.ENTRY_HEADER_RE.finditer(text))
-    for i, h in enumerate(hs):
-        yield h, text[h.start(): hs[i + 1].start() if i + 1 < len(hs) else len(text)]
-
-
-def own_entries(text: str, name: str) -> list[str]:
-    """The entries for the nominal species `name` denotes.
+def own_entries(records: list[dict], name: str) -> list[str]:
+    """The status lines of the entries for the nominal species `name` denotes.
 
     First, any entry some author treated as valid under exactly this name; then
-    an entry whose header is this genus and epithet. Never a fuzzy match:
+    an entry described under this genus and epithet. Never a fuzzy match:
     "caurinus, Sebastes" is 2 edits from Sebastes marinus, which is a different
     fish (the catalog's misapplied-name entry for S. norvegicus).
     """
     genus, epithet = name.split(" ", 1)
-    ents = list(entries(text))
-    out = [b for h, b in ents if re.search(r"Valid as " + re.escape(name) + r"\b", b)]
-    return out or [b for h, b in ents if h.group(2) == genus and h.group(1) == epithet]
+    out = [b for b in map(esch.status_text, records)
+           if re.search(r"Valid as " + re.escape(name) + r"\b", b)]
+    return out or [esch.status_text(r) for r in records
+                   if esch.entry_genus(r) == genus and r["epithet"] == epithet]
 
 
 def afs_editions(text: str, name: str, kinds: str = "Valid as") -> set[str]:
     """Names of Fishes editions cited in a '<kinds> <name>' bullet of `text`."""
     eds = set()
-    for b in re.finditer(r"•\s*(?:" + kinds + r") " + re.escape(name) + r"\b[^•]*", text):
-        eds |= {AFS_REFS[r] for r in re.findall(r"\[ref\. (\d+) \]", b.group(0)) if r in AFS_REFS}
+    for b in re.finditer(r"▌\s*(?:" + kinds + r") " + re.escape(name) + r"\b[^▌]*", text):
+        eds |= {AFS_REFS[r] for r in re.findall(r"\[ref\. (\d+)\]", b.group(0)) if r in AFS_REFS}
     return eds
 
 
-def classify(name: str, chain_targets: list[str], texts: list[str],
-             target_texts: list[str], valid_names, esch_to_afs: dict) -> dict:
+def classify(name: str, chain_targets: list[str], pages: list[list[dict]],
+             target_pages: list[list[dict]], valid_names, esch_to_afs: dict) -> dict:
     """Verdict for one rejected name.
 
-    texts         the name's own page, then the family listing, in that order
-    target_texts  the stored pages of the chain targets. A Names of Fishes
+    pages         the records of the name's own query, then of the family
+                  query, in that order
+    target_pages  the stored records of the chain targets. A Names of Fishes
                   list may have filed one of the target's nominal species
                   under this name there ("Synonym of X -- (Page et al. 2013)").
     """
     own = []
-    for text in texts:
-        own = own_entries(text, name)
+    for records in pages:
+        own = own_entries(records, name)
         if own:
             break
     statuses = set()
@@ -139,20 +134,13 @@ def classify(name: str, chain_targets: list[str], texts: list[str],
         m = STATUS_RE.search(body)
         if m:
             statuses.add((m.group(1), m.group(2)))
-    if not own:
-        # A header with "var." ("pilchardus, Clupea harengus var.") never parses,
-        # but the page still states the status.
-        for text in texts:
-            if re.search(r"Current status:\s*Valid as " + re.escape(name) + r"\b", text):
-                statuses.add(("Valid as", name))
-                own = [""]
-                break
 
     eds = set()
     for body in own:
         eds |= afs_editions(body, name)
-    for text in target_texts:
-        eds |= afs_editions(text, name, "Valid as|Synonym of")
+    for records in target_pages:
+        for text in map(esch.status_text, records):
+            eds |= afs_editions(text, name, "Valid as|Synonym of")
 
     resolved = {n for _, n in statuses}
     # Eschmeyer's current name -> Names of Fishes name where they disagree
@@ -260,38 +248,44 @@ def main():
           f" ({len(reviewed)} reviewed verdicts kept as they are)"
           + ("  [offline]" if offline else ""))
 
-    session = requests.Session()
-    n_req = 0
+    client = None
 
-    def fetch(key, params):
-        nonlocal n_req
+    def fetch(key, **params):
+        nonlocal client
         page = load_page(key)
         if page is not None or offline:
             return page
-        html = esch.fetch_params(params, session)
-        n_req += 1
-        time.sleep(esch.PAUSE_SECS if n_req % esch.PAUSE_EVERY == 0 else esch.DELAY)
-        return None if html is None else save_page(key, params, esch.normalize_html(html), today)
+        client = client or ecof_api.Client()
+        return save_page(key, params, esch.fetch_records(client, **params), today)
 
     recs, missing = {}, []
     for i, (name, chain_targets) in enumerate(todo.items(), 1):
         genus, epithet = name.split(" ", 1)
-        page = fetch(name, {"tbl": "species", "genus": genus, "species": epithet})
+        page = fetch(name, genus=genus, species=epithet)
         if page is None:
             missing.append(name)
             continue
-        texts = [page["text"]]
-        if not own_entries(page["text"], name):
+        pages = [page["records"]]
+        if not own_entries(page["records"], name):
+            # The name may be a combination the entry was neither described under
+            # nor bears now, which only its status history shows. The API cannot
+            # search status histories and returns them one record at a time, so
+            # this asks for the family's records with the name's epithet instead
+            # of the whole family. A combination whose epithet is spelled unlike
+            # both the original and the current one is missed; that only costs a
+            # "review".
+            #
             # The family comes from the List's record for the chain target. Where
             # the catalog divides a family differently (Gobiidae vs Oxudercidae,
             # see classification_crosscheck.json) the listing can miss the entry;
-            # that only costs a "review".
+            # that too only costs a "review".
             family = valid.get(chain_targets[0], {}).get("family", "")
-            fam = fetch("_family_" + family, {"tbl": "species", "family": family}) if family else None
+            fam = (fetch(f"_family_{family}_{epithet}", family=family, species=epithet)
+                   if family else None)
             if fam is not None:
-                texts.append(fam["text"])
-        target_texts = [p["text"] for p in map(esch.load_text, chain_targets) if p]
-        rec = classify(name, chain_targets, texts, target_texts, valid, esch_to_afs)
+                pages.append(fam["records"])
+        target_pages = [p["records"] for p in map(esch.load_records, chain_targets) if p]
+        rec = classify(name, chain_targets, pages, target_pages, valid, esch_to_afs)
         rec["verified"] = f"{page['fetched']} (Eschmeyer's Catalog of Fishes)"
         recs[name] = rec
         print(f"[{i}/{len(todo)}] {rec['verdict']:13s} {name}"
@@ -311,7 +305,7 @@ def main():
     for r in out.values():
         counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
     print(f"\nVerdicts: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
-          + f"  ({n_req} catalog requests)")
+          + (f"  ({client.requests} API requests, {client.records} records)" if client else ""))
     unconfirmed = [n for n, r in recs.items() if r["verdict"] == "prior_edition"]
     if unconfirmed:
         print("\nprior_edition, successor NOT checked (confirm, then mark reviewed):")
@@ -324,8 +318,7 @@ def main():
         for n in open_items:
             print(f"  {n:32s} chain target {', '.join(out[n]['chain_targets'])}")
     if missing:
-        print(f"\nNo page for {len(missing)} names" + (" (offline)" if offline else " (fetch failed)")
-              + ": " + ", ".join(missing))
+        print(f"\nNo stored records for {len(missing)} names (offline): " + ", ".join(missing))
 
     if dry_run:
         print("\n--dry-run: chain_verdicts.json NOT written.")
@@ -338,4 +331,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ecof_api.ApiError as e:
+        print(f"\nERROR: {e}", file=sys.stderr)
+        print("Nothing written. Records fetched so far are stored; run again to resume.",
+              file=sys.stderr)
+        sys.exit(1)
