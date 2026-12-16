@@ -72,18 +72,18 @@ The catalog is read through the California Academy of Sciences'
 pages. Every request goes through `../ecof_api.py`.
 
 - **Key.** Fill in the form at <https://collections.calacademy.org/ecof/data/>
-  (name, email, intended use). A confirmation link is emailed; opening it shows
-  the key. Set it as the environment variable `ECOF_API_KEY` (`export
-  ECOF_API_KEY=ecof_...` in a POSIX shell). Keys last a year. `ECOF_API_URL`
+  (name, email, intended use). A code is emailed; entering it on the page that follows
+  the form shows the key. Set it as the environment variable `ECOF_API_KEY` (`export
+  ECOF_API_KEY=ecof_...` in a POSIX shell). Keys last a year and are renewed with a code sent by email. `ECOF_API_URL`
   points the scripts at another instance of the API.
 - **Limits.** Researcher access, issued on email confirmation: 60 requests a
-  minute, 5,000 a day, 10,000 records in any 30 days. Project access, reviewed
+  minute, 5,000 a day, 5,000 records in any 30 days. Project access, reviewed
   by Academy staff: 120 a minute, 20,000 a day, 100,000 records. A record is
   one catalog name; it counts once a day however often it is returned.
 - **Cost of a run.** Species are queried 200 to a request. A cold run over
   all ~5,200 species is about 90 requests and takes under a minute. It returns
-  about 12,600 records, which is over the 10,000 of Researcher access, so a
-  full run needs Project access. Researcher access covers about 4,000 species
+  about 12,600 records, which is over the 5,000 of Researcher access, so a
+  full run needs Project access. Researcher access covers about 2,000 species
   in any 30 days, which is enough for the species an addendum adds.
 - **Errors.** A missing or rejected key, a limit reached, or any other error
   from the API stops the run with the API's message. Nothing is fetched from
