@@ -60,7 +60,7 @@ The name database is assembled in three stages:
    (`verify_classification.py`)
 2. **Apply** the Committee's published addenda (`apply_addenda.py`) — +115 species,
    22 renames, 1 withdrawal, yielding ~5,200 species (data version FF-8.1)
-3. **Enrich** with synonyms scraped from [Eschmeyer's Catalog of Fishes](https://researcharchive.calacademy.org/research/ichthyology/catalog/fishcatmain.asp) (genus transfers, strict synonyms, and historical synonym chains). A historical name the catalog attributes to a single author's placement elsewhere is looked up on its own catalog page before it is kept (`verify_chain_names.py`)
+3. **Enrich** with synonyms from [Eschmeyer's Catalog of Fishes](https://researcharchive.calacademy.org/research/ichthyology/catalog/fishcatmain.asp), read through the California Academy of Sciences' [ECoF Data API](https://collections.calacademy.org/ecof/data/) (genus transfers, strict synonyms, and historical synonym chains). The API needs a free key, set as `ECOF_API_KEY`. A historical name the catalog attributes to a single author's placement elsewhere is looked up on its own catalog page before it is kept (`verify_chain_names.py`)
 
 See [`fishfinder/README.md`](fishfinder/README.md) for full pipeline documentation.
 
@@ -70,6 +70,7 @@ See [`fishfinder/README.md`](fishfinder/README.md) for full pipeline documentati
 FISHFINDER/
 ├── parse_pdf.py              # Step 1: AFS table PDF → fish_names.json
 ├── scrape_eschmeyer.py       # Step 2: synonym enrichment from Eschmeyer's
+├── ecof_api.py               # Client for the ECoF Data API (all catalog requests)
 ├── verify_chain_names.py     # Step 2b: catalog verdicts on rejected chain names
 ├── chain_verdicts.json       # Those verdicts, applied by the map build
 ├── verify_classification.py  # Checks orders/families against Eschmeyer's classification

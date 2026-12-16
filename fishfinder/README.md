@@ -59,30 +59,56 @@ one family, Platyrhinidae, which it corrects (`FAMILY_SPELLINGS`).
 ### Step 2 — Enrich with synonyms from Eschmeyer's Catalog of Fishes
 
 ```powershell
-uv run --with requests --with beautifulsoup4 python ../scrape_eschmeyer.py
+$env:ECOF_API_KEY = "ecof_..."
+uv run --with requests python ../scrape_eschmeyer.py
 ```
 
 Queries [Eschmeyer's Catalog of Fishes](https://researcharchive.calacademy.org/research/ichthyology/catalog/fishcatmain.asp) for
 each species and adds older/synonymized names to `fish_names.json`. Handles both
 strict synonyms and genus transfers (reclassifications).
 
+The catalog is read through the California Academy of Sciences'
+[ECoF Data API](https://collections.calacademy.org/ecof/data/), not from its web
+pages. Every request goes through `../ecof_api.py`.
+
+- **Key.** Fill in the form at <https://collections.calacademy.org/ecof/data/>
+  (name, email, intended use). A confirmation link is emailed; opening it shows
+  the key. Set it as the environment variable `ECOF_API_KEY` (`export
+  ECOF_API_KEY=ecof_...` in a POSIX shell). Keys last a year. `ECOF_API_URL`
+  points the scripts at another instance of the API.
+- **Limits.** Researcher access, issued on email confirmation: 60 requests a
+  minute, 5,000 a day, 10,000 records in any 30 days. Project access, reviewed
+  by Academy staff: 120 a minute, 20,000 a day, 100,000 records.
+- **Cost of a run.** One request per species for its list of records, then one
+  per record, because only the single-record endpoint returns the status
+  history the synonym chains are read from. A cold run over all ~5,200 species
+  is about 17,800 requests and 25,000 records. That needs Project access and
+  takes about 2.5 hours. Researcher access covers about 1,400 species a day
+  and about 2,000 in any 30 days, which is enough for the species an addendum
+  adds.
+- **Errors.** A missing or rejected key, a limit reached, or any other error
+  from the API stops the run with the API's message. Nothing is fetched from
+  the catalog's web pages instead. The cache is saved first, so the next run
+  resumes where the last one stopped.
+
 Results are cached two ways, and the difference matters:
 
 - `../eschmeyer_cache.json` — the *parsed* results, one entry per species.
-- `../eschmeyer_text/` — the *normalized page text* the parser ran on.
+- `../eschmeyer_records/` — the *catalog records* the parser ran on.
 
 Interrupted runs resume from either. Only the second makes a parser change
-replayable: `--reparse` re-runs the parser over the stored text with no network
-and finishes in seconds, where re-fetching takes hours. Both are gitignored and
-have no copy in version control, so back them up before deleting.
+replayable: `--reparse` re-runs the parser over the stored records with no
+network and finishes in seconds, where re-fetching takes hours. Both are
+gitignored and have no copy in version control, so back them up before deleting.
+An `eschmeyer_text/` directory left by a version that read the web pages is not
+used.
 
-A cold run over all ~5,200 species takes **~5 hours** at a respectful request
-rate. Useful flags:
+Useful flags:
 
 | flag | effect |
 |---|---|
 | `--merge` | keep the existing map, add only what is missing (production path) |
-| `--reparse` | re-parse the stored page text, no network — use after a parser change |
+| `--reparse` | re-parse the stored records, no network — use after a parser change |
 | `--rebuild-only` | rebuild the map from the parsed cache, no network |
 | `--dry-run` | build the map but do not write `fish_names.json` |
 | `--accessed=YYYY-MM-DD` | record the date the catalog was queried, shown in the site citation |
@@ -90,8 +116,8 @@ rate. Useful flags:
 ### Step 2b — Verify the names the chain gate rejects
 
 ```powershell
-uv run --with requests --with beautifulsoup4 python ../verify_chain_names.py
-uv run --with requests --with beautifulsoup4 python ../scrape_eschmeyer.py --rebuild-only
+uv run --with requests python ../verify_chain_names.py
+uv run --with requests python ../scrape_eschmeyer.py --rebuild-only
 ```
 
 Within a catalog entry, each "Synonym of X" bullet records one author's
@@ -103,8 +129,9 @@ Bullhead, on the strength of one 1994 placement.
 The check cannot tell a disagreement from a name that an earlier edition of
 *Names of Fishes* applied to the fish. *Antennarius striatus*, in the 6th and 7th
 editions, is now *A. scaber*. So `verify_chain_names.py` looks up each rejected
-name on its own catalog page. It reads the current status and checks whether
-the 6th or 7th edition list is cited for the name. It then writes a verdict to
+name's own catalog entry, through the same API and key as Step 2. It reads the
+current status and checks whether the 6th or 7th edition list is cited for the
+name. It then writes a verdict to
 `../chain_verdicts.json` (committed): `restore`, `retarget`, `prior_edition`,
 `remove` or `review`. The map build applies the first three.
 
@@ -112,13 +139,13 @@ Entries marked `reviewed` were decided by hand and are never overwritten. A
 `prior_edition` verdict points at the target the chain proposed, and that
 successor is not checked automatically. *Squalus mitsukurii*'s chain target was
 *S. acanthias*, but the fish is *S. clarkae*. Confirm each new one, then mark it
-`reviewed`. Fetched pages go to `../eschmeyer_text/verify/`, so `--offline`
+`reviewed`. Fetched records go to `../eschmeyer_records/verify/`, so `--offline`
 replays them without the network.
 
 ### Check — classification against Eschmeyer's Catalog
 
 ```powershell
-uv run --with requests --with beautifulsoup4 python ../verify_classification.py
+uv run --with requests python ../verify_classification.py
 ```
 
 FISHFINDER never reads `class`, `order` or `family`, so nothing else notices
@@ -155,10 +182,11 @@ When a new edition of *Names of Fishes* is published:
    ```powershell
    uv run --with pymupdf python ../parse_pdf.py
    ```
-3. Back up, then delete, `../eschmeyer_cache.json` **and** `../eschmeyer_text/`
-   (neither is in version control), and re-run the synonym scraper:
+3. Back up, then delete, `../eschmeyer_cache.json` **and** `../eschmeyer_records/`
+   (neither is in version control), and re-run the synonym step (it needs
+   `ECOF_API_KEY`, see Step 2):
    ```powershell
-   uv run --with requests --with beautifulsoup4 python ../scrape_eschmeyer.py --dry-run
+   uv run --with requests python ../scrape_eschmeyer.py --dry-run
    ```
    `--dry-run` writes the proposed map to `../synonyms_dryrun.json` so it can be
    diffed against the shipped one before anything is overwritten. Re-run without
