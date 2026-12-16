@@ -14,7 +14,7 @@ Setup:
 
 ECOF_API_URL overrides the base URL (for a test instance).
 
-Limits are per key. Researcher access: 60 requests a minute, 5,000 a day and
+Limits are per key. Researcher access: 60 requests a minute, 1,000 a day and
 10,000 records in any 30 days. Project access: 120, 20,000 and 100,000. A
 record is a species name, genus name or reference; it counts once per day
 however often it is returned, and a name sent to the name check that matches

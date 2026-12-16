@@ -77,7 +77,7 @@ pages. Every request goes through `../ecof_api.py`.
   ECOF_API_KEY=ecof_...` in a POSIX shell). Keys last a year and are renewed with a code sent by email. `ECOF_API_URL`
   points the scripts at another instance of the API.
 - **Limits.** Researcher access, issued on email confirmation: 60 requests a
-  minute, 5,000 a day, 5,000 records in any 30 days. Project access, reviewed
+  minute, 1,000 a day, 5,000 records in any 30 days. Project access, reviewed
   by Academy staff: 120 a minute, 20,000 a day, 100,000 records. A record is
   one catalog name; it counts once a day however often it is returned.
 - **Cost of a run.** Species are queried 200 to a request. A cold run over
