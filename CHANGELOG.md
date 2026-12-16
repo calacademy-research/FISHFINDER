@@ -203,9 +203,9 @@ Added:
     module, `ecof_api.py`. They need a key in `ECOF_API_KEY`; the sign-up form is
     at the address above. Offline modes (`--rebuild-only`, `--reparse`,
     `--offline`) need no key.
-  - Species are queried 200 to a request. A full run over 5,222 names took 157
-    requests and 11 seconds against a test instance, where the page scrape
-    took about 5 hours. It returns about 12,700 records, which is over the
+  - Species are queried 200 to a request. A full run over 5,222 names, from an empty
+    cache, took 92 requests and 17 seconds against the API on 2026-12-15, where
+    the page scrape took about 5 hours. It returns about 12,600 records, which is over the
     10,000 the API's Researcher access allows in 30 days, so a full run needs
     Project access. An API error, including a limit reached, stops the run
     with the API's message, and the next run resumes from the cache. There is

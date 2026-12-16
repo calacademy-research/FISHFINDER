@@ -82,7 +82,7 @@ pages. Every request goes through `../ecof_api.py`.
   one catalog name; it counts once a day however often it is returned.
 - **Cost of a run.** Species are queried 200 to a request. A cold run over
   all ~5,200 species is about 160 requests and takes under a minute. It returns
-  about 12,700 records, which is over the 10,000 of Researcher access, so a
+  about 12,600 records, which is over the 10,000 of Researcher access, so a
   full run needs Project access. Researcher access covers about 4,000 species
   in any 30 days, which is enough for the species an addendum adds.
 - **Errors.** A missing or rejected key, a limit reached, or any other error
