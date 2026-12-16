@@ -78,14 +78,13 @@ pages. Every request goes through `../ecof_api.py`.
   points the scripts at another instance of the API.
 - **Limits.** Researcher access, issued on email confirmation: 60 requests a
   minute, 5,000 a day, 10,000 records in any 30 days. Project access, reviewed
-  by Academy staff: 120 a minute, 20,000 a day, 100,000 records.
-- **Cost of a run.** One request per species for its list of records, then one
-  per record, because only the single-record endpoint returns the status
-  history the synonym chains are read from. A cold run over all ~5,200 species
-  is about 17,800 requests and 25,000 records. That needs Project access and
-  takes about 2.5 hours. Researcher access covers about 1,400 species a day
-  and about 2,000 in any 30 days, which is enough for the species an addendum
-  adds.
+  by Academy staff: 120 a minute, 20,000 a day, 100,000 records. A record is
+  one catalog name; it counts once a day however often it is returned.
+- **Cost of a run.** Species are queried 200 to a request. A cold run over
+  all ~5,200 species is about 160 requests and takes under a minute. It returns
+  about 12,700 records, which is over the 10,000 of Researcher access, so a
+  full run needs Project access. Researcher access covers about 4,000 species
+  in any 30 days, which is enough for the species an addendum adds.
 - **Errors.** A missing or rejected key, a limit reached, or any other error
   from the API stops the run with the API's message. Nothing is fetched from
   the catalog's web pages instead. The cache is saved first, so the next run
@@ -98,7 +97,7 @@ Results are cached two ways, and the difference matters:
 
 Interrupted runs resume from either. Only the second makes a parser change
 replayable: `--reparse` re-runs the parser over the stored records with no
-network and finishes in seconds, where re-fetching takes hours. Both are
+network and finishes in seconds. Both are
 gitignored and have no copy in version control, so back them up before deleting.
 An `eschmeyer_text/` directory left by a version that read the web pages is not
 used.

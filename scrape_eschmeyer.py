@@ -18,8 +18,8 @@ Only the second lets a parser fix be replayed offline (--reparse). The first
 alone does not: it already contains whatever the old parser produced.
 
 Interrupted runs resume cleanly from either. Species are queried 200 to a
-request, so a cold run over all ~5,200 species is about 150 requests and takes
-a few minutes. It returns about 12,500 records, which is more than Researcher
+request, so a cold run over all ~5,200 species is about 160 requests and takes
+under a minute. It returns about 12,700 records, which is more than Researcher
 access allows in 30 days (10,000); a full run needs Project access. When a
 limit is reached the run stops with the API's message, and the next run resumes
 from the cache. With a warm cache only the new binomials are fetched.
